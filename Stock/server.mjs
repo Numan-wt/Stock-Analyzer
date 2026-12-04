@@ -530,6 +530,35 @@ async function fetchYouTubePlayerAndMeta(videoId) {
     }
   }
 
+  // 5. If publishDate is still missing (e.g. cloud IP player gate), fetch dateText via youtubei/v1/next
+  if (!publishDate) {
+    try {
+      const nextEndpoint = innertubeKey
+        ? `https://www.youtube.com/youtubei/v1/next?key=${encodeURIComponent(innertubeKey)}&prettyPrint=false`
+        : 'https://www.youtube.com/youtubei/v1/next?prettyPrint=false';
+      const nextRes = await fetch(nextEndpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'User-Agent': headers['User-Agent'] },
+        body: JSON.stringify({
+          videoId,
+          context: { client: { clientName: 'WEB', clientVersion: '2.20250101.00.00', hl: 'en', gl: 'IN' } },
+        }),
+      });
+      if (nextRes.ok) {
+        const nextTxt = await nextRes.text();
+        const dateMatch = nextTxt.match(/"dateText":\{"simpleText":"([A-Za-z]{3,9}\s+\d{1,2},\s+\d{4})"/);
+        if (dateMatch?.[1]) {
+          const parsedDt = new Date(dateMatch[1] + ' UTC');
+          if (!Number.isNaN(parsedDt.getTime())) {
+            publishDate = parsedDt.toISOString().slice(0, 10);
+          }
+        }
+      }
+    } catch {
+      // ignore next fallback failure
+    }
+  }
+
   return {
     videoId,
     title: title || `YouTube Analyst Video (${videoId})`,
@@ -1720,6 +1749,33 @@ export async function handleRequest(req, res) {
           }
         }
 
+        // Path D2: Optional Supadata external transcript API (works from Vercel/AWS IPs if SUPADATA_API_KEY env var is set)
+        const supadataKey = (process.env.SUPADATA_API_KEY || '').trim();
+        if (!originalTranscript && supadataKey && videoId) {
+          try {
+            const sdRes = await fetch(
+              `https://api.supadata.ai/v1/youtube/transcript?videoId=${encodeURIComponent(videoId)}&text=true`,
+              { headers: { 'x-api-key': supadataKey } }
+            );
+            if (sdRes.ok) {
+              const sdJson = await sdRes.json();
+              const sdText = typeof sdJson?.content === 'string' ? sdJson.content.trim() : '';
+              if (sdText.length > 15) {
+                originalTranscript = sdText;
+                detectedLanguage = sdJson?.lang || 'auto';
+                englishTranslation = await translateTextToEnglish(
+                  sdText,
+                  detectedLanguage,
+                  whisperApiKey
+                );
+                transcriptionMethod = 'Supadata YouTube Transcript + Translation';
+              }
+            }
+          } catch {
+            // ignore external transcript API failure
+          }
+        }
+
         // Path E: Metadata fallback
         if (!originalTranscript) {
           const fallbackText = `${meta.title}. ${meta.shortDescription}`.trim();
@@ -1728,6 +1784,10 @@ export async function handleRequest(req, res) {
           transcriptionMethod = whisperApiKey
             ? 'Metadata Fallback (Whisper & Captions unavailable)'
             : 'Metadata Fallback (YouTube captions unavailable)';
+          if (process.env.VERCEL && !transcriptionError) {
+            transcriptionError =
+              'YouTube blocked caption/audio scraping from Vercel cloud IP. Add SUPADATA_API_KEY in Vercel Environment Variables for cloud YouTube transcripts, type the Stock/NIFTY name directly, or run locally (`npm run server`).';
+          }
         }
       }
 
