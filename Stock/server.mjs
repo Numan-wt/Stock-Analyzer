@@ -1378,6 +1378,16 @@ function runSanityChecks({ publishDate, action, entryPrice, targetPrice, stopLos
 }
 
 function readJsonBody(req) {
+  if (req.body !== undefined) {
+    if (typeof req.body === 'string') {
+      return Promise.resolve(req.body ? JSON.parse(req.body) : {});
+    }
+    if (Buffer.isBuffer(req.body)) {
+      const str = req.body.toString('utf8');
+      return Promise.resolve(str ? JSON.parse(str) : {});
+    }
+    return Promise.resolve(req.body && typeof req.body === 'object' ? req.body : {});
+  }
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
@@ -1402,7 +1412,7 @@ function readJsonBody(req) {
   });
 }
 
-const server = http.createServer(async (req, res) => {
+export async function handleRequest(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
@@ -1820,8 +1830,12 @@ const server = http.createServer(async (req, res) => {
 
   res.writeHead(404, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify({ error: 'Not Found' }));
-});
+}
 
-server.listen(PORT, '127.0.0.1', () => {
-  console.log(`StockLens AI listening on http://127.0.0.1:${PORT}`);
-});
+const server = http.createServer(handleRequest);
+
+if (!process.env.VERCEL) {
+  server.listen(PORT, '127.0.0.1', () => {
+    console.log(`StockLens AI listening on http://127.0.0.1:${PORT}`);
+  });
+}
