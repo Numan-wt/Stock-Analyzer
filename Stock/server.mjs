@@ -355,97 +355,177 @@ function extractBalancedJson(source, startIdx, openChar = '{', closeChar = '}') 
   return null;
 }
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function fetchWithRetry(
+  url,
+  options = {},
+  { retries = 2, baseDelayMs = 350, timeoutMs = 12000, retryStatuses = [408, 429, 500, 502, 503, 504] } = {}
+) {
+  let lastError;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const signal = options.signal || AbortSignal.timeout(timeoutMs);
+      const res = await fetch(url, { ...options, signal });
+      if (res.ok || !retryStatuses.includes(res.status) || attempt === retries) {
+        return res;
+      }
+      lastError = new Error(`HTTP ${res.status}`);
+    } catch (err) {
+      lastError = err;
+      if (attempt === retries) throw err;
+    }
+    await sleep(baseDelayMs * Math.pow(2, attempt));
+  }
+  throw lastError;
+}
+
+function mergeCaptionTracks(existing, incoming) {
+  const seen = new Set(existing.map((t) => `${t.languageCode || ''}|${t.kind || ''}|${t.baseUrl || ''}`));
+  const merged = [...existing];
+  for (const t of incoming || []) {
+    if (!t?.baseUrl) continue;
+    const key = `${t.languageCode || ''}|${t.kind || ''}|${t.baseUrl}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      merged.push(t);
+    }
+  }
+  return merged;
+}
+
+function collectAudioCandidates(formats, userAgent, targetList) {
+  const seen = new Set(targetList.map((c) => c.url));
+  const audioOnly = (formats || [])
+    .filter((f) => f.mimeType && f.mimeType.startsWith('audio/') && f.url)
+    .sort((a, b) => (a.bitrate || 0) - (b.bitrate || 0));
+  const muxedFallback = (formats || [])
+    .filter((f) => f.mimeType && f.mimeType.startsWith('video/') && f.audioQuality && f.url)
+    .sort((a, b) => (a.bitrate || 0) - (b.bitrate || 0));
+
+  for (const f of [...audioOnly, ...muxedFallback]) {
+    if (!seen.has(f.url)) {
+      seen.add(f.url);
+      targetList.push({
+        url: f.url,
+        mime: f.mimeType.split(';')[0] || 'audio/mp4',
+        userAgent,
+      });
+    }
+  }
+}
+
+function parsePlayerHtmlMetadata(html, state) {
+  if (!html) return;
+  if (!state.innertubeKey) {
+    const keyMatch = html.match(/"INNERTUBE_API_KEY":"([^"]+)"/);
+    if (keyMatch) state.innertubeKey = keyMatch[1];
+  }
+  if (!state.publishDate) {
+    const dateMatch =
+      html.match(/"publishDate":"(\d{4}-\d{2}-\d{2})"/) ||
+      html.match(/itemprop="datePublished"\s+content="(\d{4}-\d{2}-\d{2})/) ||
+      html.match(/"uploadDate":"(\d{4}-\d{2}-\d{2})/);
+    if (dateMatch) state.publishDate = dateMatch[1];
+  }
+  const markerIdx = html.indexOf('ytInitialPlayerResponse');
+  if (markerIdx !== -1) {
+    const braceIdx = html.indexOf('{', markerIdx);
+    const playerJsonStr = extractBalancedJson(html, braceIdx, '{', '}');
+    if (playerJsonStr) {
+      try {
+        const player = JSON.parse(playerJsonStr);
+        state.title = state.title || player?.videoDetails?.title || '';
+        state.author = state.author || player?.videoDetails?.author || '';
+        state.shortDescription = state.shortDescription || player?.videoDetails?.shortDescription || '';
+        state.captionTracks = mergeCaptionTracks(
+          state.captionTracks,
+          player?.captions?.playerCaptionsTracklistRenderer?.captionTracks
+        );
+        const microDate = player?.microformat?.playerMicroformatRenderer?.publishDate;
+        if (!state.publishDate && microDate) state.publishDate = microDate.slice(0, 10);
+        collectAudioCandidates(
+          [
+            ...(player?.streamingData?.adaptiveFormats || []),
+            ...(player?.streamingData?.formats || []),
+          ],
+          state.browserUa,
+          state.audioCandidates
+        );
+      } catch {
+        // ignore JSON parse error
+      }
+    }
+  }
+}
+
 async function fetchYouTubePlayerAndMeta(videoId) {
+  const browserUa =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36';
   const headers = {
-    'User-Agent':
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36',
+    'User-Agent': browserUa,
     'Accept-Language': 'en-US,en;q=0.9,hi;q=0.8',
     Cookie: 'SOCS=CAESEwgDEgk0ODE3Nzk3MjQaAmVuIAEaBgiA_LyaBg',
   };
 
-  let title = '';
-  let author = '';
-  let publishDate = '';
-  let shortDescription = '';
-  let captionTracks = [];
-  let innertubeKey = '';
-  let audioUrl = null;
-  let audioMime = 'audio/mp4';
-  let audioUserAgent = 'com.google.android.youtube/20.10.38 (Linux; U; Android 14)';
+  const state = {
+    title: '',
+    author: '',
+    publishDate: '',
+    shortDescription: '',
+    captionTracks: [],
+    innertubeKey: '',
+    audioCandidates: [],
+    browserUa,
+  };
 
-  // 1, 2 & 3. Run oEmbed + watch HTML + embed HTML in parallel (embed often provides key even on cloud IPs)
-  const [oeRes, watchRes, embedRes] = await Promise.all([
-    fetch(
+  // 1. Run oEmbed + watch HTML + mobile watch HTML + embed HTML in parallel with retries
+  const [oeRes, watchRes, mWatchRes, embedRes] = await Promise.all([
+    fetchWithRetry(
       `https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${videoId}&format=json`,
-      { headers }
+      { headers },
+      { retries: 1, timeoutMs: 8000 }
     ).catch(() => null),
-    fetch(`https://www.youtube.com/watch?v=${videoId}`, { headers }).catch(() => null),
-    fetch(`https://www.youtube.com/embed/${videoId}`, { headers }).catch(() => null),
+    fetchWithRetry(`https://www.youtube.com/watch?v=${videoId}`, { headers }, { retries: 1, timeoutMs: 10000 }).catch(
+      () => null
+    ),
+    fetchWithRetry(
+      `https://m.youtube.com/watch?v=${videoId}`,
+      {
+        headers: {
+          ...headers,
+          'User-Agent':
+            'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36',
+        },
+      },
+      { retries: 1, timeoutMs: 10000 }
+    ).catch(() => null),
+    fetchWithRetry(`https://www.youtube.com/embed/${videoId}`, { headers }, { retries: 1, timeoutMs: 8000 }).catch(
+      () => null
+    ),
   ]);
 
   if (oeRes && oeRes.ok) {
     try {
       const oe = await oeRes.json();
-      title = oe.title || '';
-      author = oe.author_name || '';
+      state.title = oe.title || '';
+      state.author = oe.author_name || '';
     } catch {
       // ignore
     }
   }
 
-  if (watchRes && watchRes.ok) {
-    try {
-      const html = await watchRes.text();
-      const keyMatch = html.match(/"INNERTUBE_API_KEY":"([^"]+)"/);
-      if (keyMatch) innertubeKey = keyMatch[1];
-
-      const dateMatch =
-        html.match(/"publishDate":"(\d{4}-\d{2}-\d{2})"/) ||
-        html.match(/itemprop="datePublished"\s+content="(\d{4}-\d{2}-\d{2})/) ||
-        html.match(/"uploadDate":"(\d{4}-\d{2}-\d{2})/);
-      if (dateMatch) publishDate = dateMatch[1];
-
-      const markerIdx = html.indexOf('ytInitialPlayerResponse');
-      if (markerIdx !== -1) {
-        const braceIdx = html.indexOf('{', markerIdx);
-        const playerJsonStr = extractBalancedJson(html, braceIdx, '{', '}');
-        if (playerJsonStr) {
-          try {
-            const player = JSON.parse(playerJsonStr);
-            title = title || player?.videoDetails?.title || '';
-            author = author || player?.videoDetails?.author || '';
-            shortDescription = player?.videoDetails?.shortDescription || '';
-            captionTracks =
-              player?.captions?.playerCaptionsTracklistRenderer?.captionTracks || [];
-            const microDate = player?.microformat?.playerMicroformatRenderer?.publishDate;
-            if (!publishDate && microDate) publishDate = microDate.slice(0, 10);
-          } catch {
-            // ignore JSON parse error
-          }
-        }
+  for (const res of [watchRes, mWatchRes, embedRes]) {
+    if (res && res.ok) {
+      try {
+        parsePlayerHtmlMetadata(await res.text(), state);
+      } catch {
+        // ignore
       }
-    } catch {
-      // ignore
     }
   }
 
-  if (embedRes && embedRes.ok) {
-    try {
-      const embedHtml = await embedRes.text();
-      if (!innertubeKey) {
-        const keyMatch = embedHtml.match(/"INNERTUBE_API_KEY":"([^"]+)"/);
-        if (keyMatch) innertubeKey = keyMatch[1];
-      }
-      if (!publishDate) {
-        const dateMatch = embedHtml.match(/"publishDate":"(\d{4}-\d{2}-\d{2})"/);
-        if (dateMatch) publishDate = dateMatch[1];
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  // 4. Innertube ANDROID, IOS, and MWEB clients (with key) for live captionTracks & direct audio URL
+  // 2. Innertube ANDROID, IOS, MWEB, ANDROID_VR, and WEB_EMBEDDED clients for live captionTracks & audio streams
   const clients = [
     {
       ua: 'com.google.android.youtube/20.10.38 (Linux; U; Android 14)',
@@ -477,80 +557,105 @@ async function fetchYouTubePlayerAndMeta(videoId) {
         gl: 'IN',
       },
     },
+    {
+      ua: 'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+      client: {
+        clientName: 'ANDROID_VR',
+        clientVersion: '1.60.19',
+        deviceMake: 'Oculus',
+        deviceModel: 'Quest 3',
+        androidSdkVersion: 32,
+        hl: 'en',
+        gl: 'IN',
+      },
+    },
+    {
+      ua: browserUa,
+      client: {
+        clientName: 'WEB_EMBEDDED_PLAYER',
+        clientVersion: '1.20240723.00.00',
+        hl: 'en',
+        gl: 'IN',
+      },
+      extraBody: { thirdParty: { embedUrl: 'https://www.youtube.com/' } },
+    },
   ];
 
-  const playerEndpoint = innertubeKey
-    ? `https://www.youtube.com/youtubei/v1/player?key=${encodeURIComponent(innertubeKey)}&prettyPrint=false`
+  const playerEndpoint = state.innertubeKey
+    ? `https://www.youtube.com/youtubei/v1/player?key=${encodeURIComponent(state.innertubeKey)}&prettyPrint=false`
     : 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false';
 
   for (const cfg of clients) {
     try {
-      const itRes = await fetch(playerEndpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'User-Agent': cfg.ua,
+      const itRes = await fetchWithRetry(
+        playerEndpoint,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'User-Agent': cfg.ua,
+          },
+          body: JSON.stringify({
+            videoId,
+            context: { client: cfg.client, ...(cfg.extraBody || {}) },
+          }),
         },
-        body: JSON.stringify({
-          videoId,
-          context: { client: cfg.client },
-        }),
-      });
+        { retries: 1, timeoutMs: 10000 }
+      );
       if (itRes.ok) {
         const itData = await itRes.json();
-        title = title || itData?.videoDetails?.title || '';
-        author = author || itData?.videoDetails?.author || '';
-        shortDescription = shortDescription || itData?.videoDetails?.shortDescription || '';
+        state.title = state.title || itData?.videoDetails?.title || '';
+        state.author = state.author || itData?.videoDetails?.author || '';
+        state.shortDescription = state.shortDescription || itData?.videoDetails?.shortDescription || '';
         const microDate = itData?.microformat?.playerMicroformatRenderer?.publishDate;
-        if (!publishDate && microDate) publishDate = microDate.slice(0, 10);
+        if (!state.publishDate && microDate) state.publishDate = microDate.slice(0, 10);
 
-        const itCaptions =
-          itData?.captions?.playerCaptionsTracklistRenderer?.captionTracks || [];
-        if (itCaptions.length > 0) {
-          // Prefer Innertube captionTracks since web HTML timedtext URLs often return empty body
-          captionTracks = itCaptions;
-        }
+        state.captionTracks = mergeCaptionTracks(
+          state.captionTracks,
+          itData?.captions?.playerCaptionsTracklistRenderer?.captionTracks
+        );
 
-        if (!audioUrl) {
-          const formats = itData?.streamingData?.adaptiveFormats || [];
-          const audioFormats = formats
-            .filter((f) => f.mimeType && f.mimeType.startsWith('audio/') && f.url)
-            .sort((a, b) => (a.bitrate || 0) - (b.bitrate || 0));
-          const chosen = audioFormats[0];
-          if (chosen?.url) {
-            audioUrl = chosen.url;
-            audioMime = chosen.mimeType.split(';')[0] || 'audio/mp4';
-            audioUserAgent = cfg.ua;
-          }
-        }
-        if (captionTracks.length > 0 && audioUrl) break;
+        collectAudioCandidates(
+          [
+            ...(itData?.streamingData?.adaptiveFormats || []),
+            ...(itData?.streamingData?.formats || []),
+          ],
+          cfg.ua,
+          state.audioCandidates
+        );
+
+        if (state.captionTracks.length > 0 && state.audioCandidates.length >= 2) break;
       }
     } catch {
-      // ignore innertube failure
+      // ignore innertube client failure and try next client
     }
   }
 
-  // 5. If publishDate is still missing (e.g. cloud IP player gate), fetch dateText via youtubei/v1/next
-  if (!publishDate) {
+  // 3. If publishDate is still missing (e.g. cloud IP player gate), fetch dateText via youtubei/v1/next
+  if (!state.publishDate) {
     try {
-      const nextEndpoint = innertubeKey
-        ? `https://www.youtube.com/youtubei/v1/next?key=${encodeURIComponent(innertubeKey)}&prettyPrint=false`
+      const nextEndpoint = state.innertubeKey
+        ? `https://www.youtube.com/youtubei/v1/next?key=${encodeURIComponent(state.innertubeKey)}&prettyPrint=false`
         : 'https://www.youtube.com/youtubei/v1/next?prettyPrint=false';
-      const nextRes = await fetch(nextEndpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'User-Agent': headers['User-Agent'] },
-        body: JSON.stringify({
-          videoId,
-          context: { client: { clientName: 'WEB', clientVersion: '2.20250101.00.00', hl: 'en', gl: 'IN' } },
-        }),
-      });
+      const nextRes = await fetchWithRetry(
+        nextEndpoint,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'User-Agent': browserUa },
+          body: JSON.stringify({
+            videoId,
+            context: { client: { clientName: 'WEB', clientVersion: '2.20250101.00.00', hl: 'en', gl: 'IN' } },
+          }),
+        },
+        { retries: 1, timeoutMs: 8000 }
+      );
       if (nextRes.ok) {
         const nextTxt = await nextRes.text();
         const dateMatch = nextTxt.match(/"dateText":\{"simpleText":"([A-Za-z]{3,9}\s+\d{1,2},\s+\d{4})"/);
         if (dateMatch?.[1]) {
           const parsedDt = new Date(dateMatch[1] + ' UTC');
           if (!Number.isNaN(parsedDt.getTime())) {
-            publishDate = parsedDt.toISOString().slice(0, 10);
+            state.publishDate = parsedDt.toISOString().slice(0, 10);
           }
         }
       }
@@ -559,17 +664,34 @@ async function fetchYouTubePlayerAndMeta(videoId) {
     }
   }
 
+  const primaryAudio = state.audioCandidates[0] || null;
   return {
     videoId,
-    title: title || `YouTube Analyst Video (${videoId})`,
-    author: author || 'YouTube Stock Analyst',
-    publishDate,
-    shortDescription,
-    captionTracks,
-    audioUrl,
-    audioMime,
-    audioUserAgent,
+    title: state.title || `YouTube Analyst Video (${videoId})`,
+    author: state.author || 'YouTube Stock Analyst',
+    publishDate: state.publishDate,
+    shortDescription: state.shortDescription,
+    captionTracks: state.captionTracks,
+    audioCandidates: state.audioCandidates,
+    audioUrl: primaryAudio?.url || null,
+    audioMime: primaryAudio?.mime || 'audio/mp4',
+    audioUserAgent: primaryAudio?.userAgent || 'com.google.android.youtube/20.10.38 (Linux; U; Android 14)',
   };
+}
+
+function buildCaptionFetchUrls(baseUrl) {
+  const urls = [];
+  const hasFmt = /[?&]fmt=/.test(baseUrl);
+  const sep = baseUrl.includes('?') ? '&' : '?';
+  if (!hasFmt) {
+    urls.push(`${baseUrl}${sep}fmt=json3`);
+    urls.push(`${baseUrl}${sep}fmt=srv3`);
+  }
+  urls.push(baseUrl);
+  if (!/[?&]tlang=/.test(baseUrl)) {
+    urls.push(`${baseUrl}${sep}tlang=en&fmt=json3`);
+  }
+  return urls;
 }
 
 async function fetchYouTubeCaptions(captionTracks) {
@@ -582,123 +704,158 @@ async function fetchYouTubeCaptions(captionTracks) {
     return 3;
   };
   const ordered = [...captionTracks].sort((a, b) => scoreTrack(a) - scoreTrack(b));
+  const captionHeaders = {
+    'User-Agent':
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36',
+    Referer: 'https://www.youtube.com/',
+    Origin: 'https://www.youtube.com',
+  };
 
   for (const track of ordered) {
     if (!track?.baseUrl) continue;
-
-    try {
-      const jsonUrl = track.baseUrl.includes('fmt=')
-        ? track.baseUrl
-        : `${track.baseUrl}&fmt=json3`;
-      const res = await fetch(jsonUrl);
-      if (res.ok) {
+    for (const url of buildCaptionFetchUrls(track.baseUrl)) {
+      try {
+        const res = await fetchWithRetry(url, { headers: captionHeaders }, { retries: 1, timeoutMs: 8000 });
+        if (!res.ok) continue;
         const body = await res.text();
+        if (!body || !body.trim()) continue;
         const parsed = body.trim().startsWith('{')
           ? parseJson3Transcript(body)
           : parseXmlTranscript(body);
-        if (parsed && parsed.length > 15) {
+        if (parsed && parsed.length > 5) {
+          const isTlangEn = /[?&]tlang=en/.test(url);
           return {
             text: parsed,
-            language: track.languageCode || 'unknown',
-            isAutoGenerated: track.kind === 'asr',
+            language: isTlangEn ? 'en' : track.languageCode || 'unknown',
+            isAutoGenerated: track.kind === 'asr' || isTlangEn,
           };
         }
+      } catch {
+        // try next URL format or track
       }
-    } catch {
-      // try XML fallback
-    }
-
-    try {
-      const res = await fetch(track.baseUrl);
-      if (res.ok) {
-        const xml = await res.text();
-        const parsed = parseXmlTranscript(xml);
-        if (parsed && parsed.length > 15) {
-          return {
-            text: parsed,
-            language: track.languageCode || 'unknown',
-            isAutoGenerated: track.kind === 'asr',
-          };
-        }
-      }
-    } catch {
-      // try next track
     }
   }
 
   return null;
 }
 
-async function downloadAudioBuffer(audioUrl, audioMime, userAgent) {
-  const res = await fetch(audioUrl, {
-    headers: {
-      'User-Agent': userAgent || 'com.google.android.youtube/20.10.38 (Linux; U; Android 14)',
-    },
-  });
-  if (!res.ok) {
-    throw new Error(`Audio/video stream download failed (${res.status})`);
+async function downloadAudioBuffer(audioInput, audioMime, userAgent) {
+  const candidates = Array.isArray(audioInput)
+    ? audioInput
+    : audioInput
+    ? [{ url: audioInput, mime: audioMime, userAgent }]
+    : [];
+
+  if (candidates.length === 0) {
+    throw new Error('No YouTube audio stream URLs available.');
   }
-  const arrayBuf = await res.arrayBuffer();
-  // OpenAI Whisper max upload size is 25MB
-  const maxBytes = 24 * 1024 * 1024;
-  const sliced = arrayBuf.byteLength > maxBytes ? arrayBuf.slice(0, maxBytes) : arrayBuf;
-  const effectiveMime = res.headers.get('content-type')?.split(';')[0] || audioMime || 'audio/mp4';
-  const ext = effectiveMime.includes('webm')
-    ? 'webm'
-    : effectiveMime.includes('mpeg') || effectiveMime.includes('mp3')
-    ? 'mp3'
-    : effectiveMime.includes('wav')
-    ? 'wav'
-    : effectiveMime.includes('mp4')
-    ? 'm4a'
-    : 'mp4';
-  return { buffer: sliced, mime: effectiveMime, ext };
+
+  let lastErr = new Error('Audio stream download failed');
+  for (const candidate of candidates) {
+    if (!candidate?.url) continue;
+    try {
+      const res = await fetchWithRetry(
+        candidate.url,
+        {
+          headers: {
+            'User-Agent':
+              candidate.userAgent || 'com.google.android.youtube/20.10.38 (Linux; U; Android 14)',
+            Referer: 'https://www.youtube.com/',
+          },
+        },
+        { retries: 2, timeoutMs: 20000 }
+      );
+      if (!res.ok) {
+        lastErr = new Error(`Audio/video stream download failed (${res.status})`);
+        continue;
+      }
+      const arrayBuf = await res.arrayBuffer();
+      if (arrayBuf.byteLength < 1024) {
+        lastErr = new Error('Downloaded audio stream was empty');
+        continue;
+      }
+      // OpenAI Whisper max upload size is 25MB
+      const maxBytes = 24 * 1024 * 1024;
+      const sliced = arrayBuf.byteLength > maxBytes ? arrayBuf.slice(0, maxBytes) : arrayBuf;
+      const effectiveMime =
+        res.headers.get('content-type')?.split(';')[0] || candidate.mime || audioMime || 'audio/mp4';
+      const ext = effectiveMime.includes('webm')
+        ? 'webm'
+        : effectiveMime.includes('mpeg') || effectiveMime.includes('mp3')
+        ? 'mp3'
+        : effectiveMime.includes('wav')
+        ? 'wav'
+        : effectiveMime.includes('mp4')
+        ? 'm4a'
+        : 'mp4';
+      return { buffer: sliced, mime: effectiveMime, ext };
+    } catch (err) {
+      lastErr = err instanceof Error ? err : new Error(String(err));
+    }
+  }
+
+  throw lastErr;
 }
 
 async function callWhisperTranscribeAndTranslate(audioBuffer, mime, ext, apiKey) {
-  const blob = new Blob([audioBuffer], { type: mime });
+  const buildForm = (includeVerbose) => {
+    const blob = new Blob([audioBuffer], { type: mime });
+    const form = new FormData();
+    form.append('file', blob, `audio.${ext}`);
+    form.append('model', 'whisper-1');
+    if (includeVerbose) form.append('response_format', 'verbose_json');
+    return form;
+  };
 
-  const formTrans = new FormData();
-  formTrans.append('file', blob, `audio.${ext}`);
-  formTrans.append('model', 'whisper-1');
-  formTrans.append('response_format', 'verbose_json');
-
-  const formTl = new FormData();
-  formTl.append('file', blob, `audio.${ext}`);
-  formTl.append('model', 'whisper-1');
-
-  // Run transcription (original language) and English translation in parallel for minimum latency
+  // Run transcription (original language) and English translation in parallel with retries
   const [transRes, tlRes] = await Promise.all([
-    fetch('https://api.openai.com/v1/audio/transcriptions', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${apiKey}` },
-      body: formTrans,
-    }),
-    fetch('https://api.openai.com/v1/audio/translations', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${apiKey}` },
-      body: formTl,
-    }).catch(() => null),
+    fetchWithRetry(
+      'https://api.openai.com/v1/audio/transcriptions',
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${apiKey}` },
+        body: buildForm(true),
+      },
+      { retries: 2, timeoutMs: 45000 }
+    ).catch(() => null),
+    fetchWithRetry(
+      'https://api.openai.com/v1/audio/translations',
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${apiKey}` },
+        body: buildForm(false),
+      },
+      { retries: 2, timeoutMs: 45000 }
+    ).catch(() => null),
   ]);
 
-  if (!transRes.ok) {
-    const errText = await transRes.text();
-    throw new Error(`Whisper transcription API error (${transRes.status}): ${errText}`);
+  let originalText = '';
+  let detectedLanguage = 'unknown';
+  if (transRes && transRes.ok) {
+    const transJson = await transRes.json();
+    originalText = (transJson.text || '').trim();
+    detectedLanguage = transJson.language || 'unknown';
   }
-
-  const transJson = await transRes.json();
-  const originalText = (transJson.text || '').trim();
-  const detectedLanguage = transJson.language || 'unknown';
 
   let englishText = originalText;
   if (
-    detectedLanguage.toLowerCase() !== 'english' &&
-    detectedLanguage.toLowerCase() !== 'en' &&
+    (!originalText ||
+      (detectedLanguage.toLowerCase() !== 'english' && detectedLanguage.toLowerCase() !== 'en')) &&
     tlRes &&
     tlRes.ok
   ) {
     const tlJson = await tlRes.json();
     if (tlJson.text) englishText = tlJson.text.trim();
+  }
+
+  if (!originalText && englishText) {
+    originalText = englishText;
+    detectedLanguage = 'en';
+  }
+
+  if (!originalText) {
+    const statusInfo = transRes ? `${transRes.status}: ${await transRes.text().catch(() => '')}` : 'network error';
+    throw new Error(`Whisper transcription API error (${statusInfo})`);
   }
 
   return { originalText, englishText, detectedLanguage };
@@ -713,25 +870,29 @@ async function translateTextToEnglish(text, sourceLang, apiKey) {
   // Prefer OpenAI LLM translation when API key is available
   if (apiKey) {
     try {
-      const res = await fetch('https://api.openai.com/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${apiKey}`,
+      const res = await fetchWithRetry(
+        'https://api.openai.com/v1/chat/completions',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${apiKey}`,
+          },
+          body: JSON.stringify({
+            model: 'gpt-4o-mini',
+            temperature: 0.1,
+            messages: [
+              {
+                role: 'system',
+                content:
+                  'Translate the following stock market video transcript accurately into clear English, preserving all stock names, prices, targets, stop-losses, and technical terms.',
+              },
+              { role: 'user', content: text.slice(0, 12000) },
+            ],
+          }),
         },
-        body: JSON.stringify({
-          model: 'gpt-4o-mini',
-          temperature: 0.1,
-          messages: [
-            {
-              role: 'system',
-              content:
-                'Translate the following stock market video transcript accurately into clear English, preserving all stock names, prices, targets, stop-losses, and technical terms.',
-            },
-            { role: 'user', content: text.slice(0, 12000) },
-          ],
-        }),
-      });
+        { retries: 1, timeoutMs: 20000 }
+      );
       if (res.ok) {
         const data = await res.json();
         const translated = data?.choices?.[0]?.message?.content?.trim();
@@ -742,17 +903,31 @@ async function translateTextToEnglish(text, sourceLang, apiKey) {
     }
   }
 
-  // Fallback free translation endpoint for Hindi/regional captions
+  // Fallback free translation endpoint for Hindi/regional captions (chunked to avoid URL length limits)
   try {
-    const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q=${encodeURIComponent(
-      text.slice(0, 4500)
-    )}`;
-    const res = await fetch(url);
-    if (res.ok) {
+    const chunks = [];
+    for (let i = 0; i < Math.min(text.length, 9000); i += 1800) {
+      chunks.push(text.slice(i, i + 1800));
+    }
+    const translatedParts = [];
+    for (const chunk of chunks) {
+      const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q=${encodeURIComponent(
+        chunk
+      )}`;
+      const res = await fetchWithRetry(url, {}, { retries: 1, timeoutMs: 10000 });
+      if (!res.ok) {
+        translatedParts.push(chunk);
+        continue;
+      }
       const data = await res.json();
       if (Array.isArray(data?.[0])) {
-        return data[0].map((seg) => seg[0]).join('').trim();
+        translatedParts.push(data[0].map((seg) => seg[0]).join('').trim());
+      } else {
+        translatedParts.push(chunk);
       }
+    }
+    if (translatedParts.length > 0) {
+      return translatedParts.join(' ').trim();
     }
   } catch {
     // fallback to original text
@@ -856,10 +1031,34 @@ async function searchYahooSymbol(query, { indianOnly = false, requireNameOverlap
   }
 }
 
-function matchesKeyword(lowerText, kw) {
-  if (!lowerText || !kw) return false;
+function countKeywordMentions(lowerText, kw) {
+  if (!lowerText || !kw) return 0;
   const escaped = kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, 'i').test(lowerText);
+  const regex = new RegExp(`(?:^|[^a-z0-9])${escaped}(?=$|[^a-z0-9])`, 'gi');
+  let count = 0;
+  while (regex.exec(lowerText) !== null) {
+    count++;
+  }
+  return count;
+}
+
+function countStockMentionsInText(lowerText, item) {
+  if (!lowerText || !item?.keywords?.length) return 0;
+  let working = lowerText;
+  if (item.stockId === 'NIFTY') {
+    working = working.replace(/\b(?:bank\s*nifty|nifty\s*bank|banknifty)\b/gi, ' ');
+  }
+  let total = 0;
+  const sortedKws = [...item.keywords].sort((a, b) => b.length - a.length);
+  for (const kw of sortedKws) {
+    const c = countKeywordMentions(working, kw);
+    if (c > 0) {
+      total += c;
+      const escaped = kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      working = working.replace(new RegExp(`(?:^|[^a-z0-9])${escaped}(?=$|[^a-z0-9])`, 'gi'), ' ');
+    }
+  }
+  return total;
 }
 
 const STOP_WORDS = new Set([
@@ -905,7 +1104,7 @@ const GENERIC_HASHTAGS = new Set([
   'largecap', 'multibagger', 'buy', 'sell', 'hold', 'target', 'stoploss',
 ]);
 
-async function detectStockFromHashtags(title, description, author = '') {
+async function collectHashtagStocks(title, description, author = '') {
   const preDisclaimerTitle = String(title || '').split(/disclaimer/i)[0];
   const preDisclaimerDesc = String(description || '').split(/disclaimer/i)[0];
   const combined = `${preDisclaimerTitle} ${preDisclaimerDesc}`;
@@ -916,7 +1115,8 @@ async function detectStockFromHashtags(title, description, author = '') {
       .filter((w) => w.length >= 3)
   );
 
-  const rawTags = [];
+  const tagCounts = new Map();
+  const tagMap = new Map();
   const tagRegex = /#([a-zA-Z0-9_&]+)/g;
   let m;
   while ((m = tagRegex.exec(combined)) !== null) {
@@ -930,64 +1130,126 @@ async function detectStockFromHashtags(title, description, author = '') {
     ) {
       continue;
     }
-    if (!rawTags.some((t) => t.toLowerCase() === lower)) {
-      rawTags.push(tag);
-    }
+    tagCounts.set(lower, (tagCounts.get(lower) || 0) + 1);
+    if (!tagMap.has(lower)) tagMap.set(lower, tag);
   }
 
   const indexIds = new Set(['BANKNIFTY', 'NIFTY', 'SENSEX']);
   const equityStocks = STOCK_CATALOG.filter((s) => !indexIds.has(s.stockId));
+  const results = [];
+  const unresolvedTags = [];
 
-  for (const tag of rawTags) {
-    const lower = tag.toLowerCase();
+  for (const [lower, tag] of tagMap.entries()) {
+    const count = tagCounts.get(lower) || 1;
     const catalogMatch = equityStocks.find(
       (item) =>
         item.stockId.toLowerCase() === lower ||
         item.symbol.toLowerCase() === lower ||
         item.keywords.some((kw) => kw === lower || kw.replace(/\s+/g, '') === lower)
     );
-    if (catalogMatch) return catalogMatch;
+    if (catalogMatch) {
+      results.push({ stock: catalogMatch, count });
+    } else {
+      unresolvedTags.push({ tag, count });
+    }
   }
 
-  for (const tag of rawTags.slice(0, 5)) {
-    const spaced = tag.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/_/g, ' ');
-    const yahooResolved =
-      (await searchYahooSymbol(tag, { indianOnly: true, requireNameOverlap: true })) ||
-      (spaced !== tag
-        ? await searchYahooSymbol(spaced, { indianOnly: true, requireNameOverlap: true })
-        : null);
-    if (yahooResolved) return yahooResolved;
+  const resolvedDynamic = await Promise.all(
+    unresolvedTags.slice(0, 5).map(async ({ tag, count }) => {
+      const spaced = tag.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/_/g, ' ');
+      const yahooResolved =
+        (await searchYahooSymbol(tag, { indianOnly: true, requireNameOverlap: true })) ||
+        (spaced !== tag
+          ? await searchYahooSymbol(spaced, { indianOnly: true, requireNameOverlap: true })
+          : null);
+      return yahooResolved ? { stock: yahooResolved, count } : null;
+    })
+  );
+
+  for (const entry of resolvedDynamic) {
+    if (entry) results.push(entry);
   }
 
-  return null;
+  return results;
 }
 
-async function detectStockFromText(title, description, englishText, author = '', originalText = '') {
-  const indexIds = new Set(['BANKNIFTY', 'NIFTY', 'SENSEX']);
-  const equityStocks = STOCK_CATALOG.filter((s) => !indexIds.has(s.stockId));
-  // Check BANKNIFTY before NIFTY so "bank nifty" doesn't match "nifty" first
-  const indexStocks = [
-    ...STOCK_CATALOG.filter((s) => s.stockId === 'BANKNIFTY'),
-    ...STOCK_CATALOG.filter((s) => s.stockId === 'SENSEX'),
-    ...STOCK_CATALOG.filter((s) => s.stockId === 'NIFTY'),
-  ];
+function buildDynamicSearchKeywords(stock) {
+  const kws = new Set();
+  if (stock.symbol && stock.symbol.length >= 2) {
+    kws.add(stock.symbol.toLowerCase());
+  }
+  const cleanName = String(stock.name || '')
+    .toLowerCase()
+    .replace(/\b(?:limited|ltd|india|industries|technologies|tech|enterprises|corp|corporation|company|services)\b/g, ' ')
+    .replace(/[^a-z0-9&\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (cleanName.length >= 3) kws.add(cleanName);
+  const firstWord = cleanName.split(/\s+/)[0];
+  if (firstWord && firstWord.length >= 4 && !STOP_WORDS.has(firstWord)) {
+    kws.add(firstWord);
+  }
+  return [...kws];
+}
 
-  const transcriptLower = `${englishText || ''} ${originalText || ''}`.toLowerCase();
+export async function detectStockFromText(title, description, englishText, author = '', originalText = '') {
+  const indexIds = new Set(['BANKNIFTY', 'NIFTY', 'SENSEX']);
+  const engLower = String(englishText || '').toLowerCase();
+  const origLower = String(originalText || '').toLowerCase();
   const cleanTitle = stripHashtagsAndUrls(title);
   const cleanDesc = stripHashtagsAndUrls(description);
-  const metaLower = `${cleanTitle} ${cleanDesc}`.toLowerCase();
+  const titleLower = cleanTitle.toLowerCase();
+  const descLower = cleanDesc.toLowerCase();
 
-  // 1. Specific equities mentioned in spoken transcript (translated + original)
-  for (const item of equityStocks) {
-    if (item.keywords.some((kw) => matchesKeyword(transcriptLower, kw))) return item;
+  const mentionMap = new Map();
+  const ensureEntry = (stock) => {
+    if (!mentionMap.has(stock.stockId)) {
+      mentionMap.set(stock.stockId, {
+        stock,
+        isIndex: indexIds.has(stock.stockId),
+        transcriptMentions: 0,
+        titleMentions: 0,
+        hashtagMentions: 0,
+        descMentions: 0,
+      });
+    }
+    return mentionMap.get(stock.stockId);
+  };
+
+  // 1. Count ALL STOCK_CATALOG mentions across transcript, title, and description
+  for (const item of STOCK_CATALOG) {
+    const tEng = countStockMentionsInText(engLower, item);
+    const tOrig = countStockMentionsInText(origLower, item);
+    const transcriptMentions = Math.max(tEng, tOrig);
+    const titleMentions = countStockMentionsInText(titleLower, item);
+    const descMentions = countStockMentionsInText(descLower, item);
+
+    if (transcriptMentions > 0 || titleMentions > 0 || descMentions > 0) {
+      const entry = ensureEntry(item);
+      entry.transcriptMentions = Math.max(entry.transcriptMentions, transcriptMentions);
+      entry.titleMentions = Math.max(entry.titleMentions, titleMentions);
+      entry.descMentions = Math.max(entry.descMentions, descMentions);
+    }
   }
-  // 2. Specific equities in clean title/description (hashtags & URLs stripped!)
-  for (const item of equityStocks) {
-    if (item.keywords.some((kw) => matchesKeyword(metaLower, kw))) return item;
+
+  // 2. Collect ALL stock hashtags in title / pre-disclaimer description (e.g. #bel, #cdsl, #tatamotors)
+  const hashtagEntries = await collectHashtagStocks(title, description, author);
+  for (const { stock, count } of hashtagEntries) {
+    const entry = ensureEntry(stock);
+    entry.hashtagMentions += count;
+    // Also count transcript/title/desc mentions for dynamically resolved hashtag stocks
+    if (!STOCK_CATALOG.some((s) => s.stockId === stock.stockId)) {
+      const kws = buildDynamicSearchKeywords(stock);
+      const itemWithKws = { ...stock, keywords: kws };
+      entry.transcriptMentions = Math.max(
+        entry.transcriptMentions,
+        countStockMentionsInText(engLower, itemWithKws),
+        countStockMentionsInText(origLower, itemWithKws)
+      );
+      entry.titleMentions = Math.max(entry.titleMentions, countStockMentionsInText(titleLower, itemWithKws));
+      entry.descMentions = Math.max(entry.descMentions, countStockMentionsInText(descLower, itemWithKws));
+    }
   }
-  // 3. Specific stock hashtags in title / pre-disclaimer description (e.g. #bel, #cdsl, #tatamotors)
-  const hashtagStock = await detectStockFromHashtags(title, description, author);
-  if (hashtagStock) return hashtagStock;
 
   const authorLower = String(author || '').trim().toLowerCase();
   const stripNoise = (txt) => {
@@ -1000,19 +1262,28 @@ async function detectStockFromText(title, description, englishText, author = '',
     return out.replace(/\s+/g, ' ').trim();
   };
 
-  // 4. Try resolving each clean title segment via Yahoo Finance Search (works for ANY new/unlisted company!)
+  // 3. Extract dynamic / unlisted company candidates from title segments, speech triggers, proper nouns, & repeated words
   const segments = cleanTitle
     .split(/[-|:—•]/)
     .map((s) => stripNoise(s))
     .filter((s) => s.length >= 3 && s.toLowerCase() !== authorLower);
 
-  for (const seg of segments) {
-    const yahooResolved = await searchYahooSymbol(seg, { indianOnly: true, requireNameOverlap: true });
-    if (yahooResolved) return yahooResolved;
-  }
+  const dynamicCandidates = new Set();
+  const alreadyCovered = (phrase) => {
+    const lower = phrase.toLowerCase();
+    for (const { stock } of mentionMap.values()) {
+      if (
+        stock.stockId.toLowerCase() === lower ||
+        stock.symbol.toLowerCase() === lower ||
+        stock.name.toLowerCase().includes(lower) ||
+        (stock.keywords || []).some((kw) => kw === lower || lower.includes(kw))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
 
-  // 5. Extract contextual company candidates & proper nouns from transcript (works for ANY company!)
-  const candidates = new Set();
   const addCandidate = (raw) => {
     const words = String(raw || '')
       .replace(/[^a-zA-Z0-9&\s]/g, ' ')
@@ -1021,42 +1292,36 @@ async function detectStockFromText(title, description, englishText, author = '',
       .filter((w) => w.length >= 2 && !STOP_WORDS.has(w.toLowerCase()));
     if (words.length >= 1 && words.length <= 3) {
       const phrase = words.join(' ');
-      if (phrase.toLowerCase() !== authorLower && phrase.length >= 3) {
-        candidates.add(phrase);
+      if (phrase.toLowerCase() !== authorLower && phrase.length >= 3 && !alreadyCovered(phrase)) {
+        dynamicCandidates.add(phrase);
       }
     }
   };
-
-  const combinedSpeech = `${englishText || ''}\n${originalText || ''}`;
-  const afterTriggerRegex =
-    /(?:talking about|talk about|talk on|talking on|discuss(?:ing)?|view on|call on|chart of|stock of|share of|shares of|look at|looking at|focus(?:\s+is)?\s+on|attention(?:\s+is)?\s+on|eye on|betting on|bullish on|bearish on|positive on|negative on|buy in|sell in|company called|company named|stock named|company is|stock is|pick is|recommend(?:ed)?)\s+([a-zA-Z0-9&]+(?:\s+[a-zA-Z0-9&]+){0,2})/gi;
-  let m;
-  while ((m = afterTriggerRegex.exec(combinedSpeech)) !== null && candidates.size < 14) {
-    addCandidate(m[1]);
-  }
-
-  const beforeTriggerRegex =
-    /\b([a-zA-Z0-9&]+(?:\s+[a-zA-Z0-9&]+){0,2})(?:'s)?\s+(?:share|shares|stock|chart|counter|limited|ltd|industries|motors|power|energy|pharma|bank|finance|finserv|technologies|tech|steel|cement|infra|enterprises|corrected|rallied|broke\s+out|regained)\b/gi;
-  while ((m = beforeTriggerRegex.exec(combinedSpeech)) !== null && candidates.size < 22) {
-    addCandidate(m[1]);
-  }
-
-  // Capitalized proper nouns inside English transcript (e.g. "Titan", "Netweb", "Zaggle", "Waaree")
-  const properNounRegex = /\b([A-Z][a-zA-Z&]{2,}(?:\s+[A-Z][a-zA-Z&]{2,}){0,1})\b/g;
-  while ((m = properNounRegex.exec(englishText || '')) !== null && candidates.size < 30) {
-    addCandidate(m[1]);
-  }
 
   for (const seg of segments) {
     addCandidate(seg);
   }
 
-  for (const cand of candidates) {
-    const yahooResolved = await searchYahooSymbol(cand, { indianOnly: true, requireNameOverlap: true });
-    if (yahooResolved) return yahooResolved;
+  const combinedSpeech = `${englishText || ''}\n${originalText || ''}`;
+  const afterTriggerRegex =
+    /(?:talking about|talk about|talk on|talking on|discuss(?:ing)?|view on|call on|chart of|stock of|share of|shares of|look at|looking at|focus(?:\s+is)?\s+on|attention(?:\s+is)?\s+on|eye on|betting on|bullish on|bearish on|positive on|negative on|buy in|sell in|company called|company named|stock named|company is|stock is|pick is|recommend(?:ed)?)\s+([a-zA-Z0-9&]+(?:\s+[a-zA-Z0-9&]+){0,2})/gi;
+  let m;
+  while ((m = afterTriggerRegex.exec(combinedSpeech)) !== null && dynamicCandidates.size < 10) {
+    addCandidate(m[1]);
   }
 
-  // 6. Frequency-ranked non-stopword 1-word and 2-word phrases from speech & title
+  const beforeTriggerRegex =
+    /\b([a-zA-Z0-9&]+(?:\s+[a-zA-Z0-9&]+){0,2})(?:'s)?\s+(?:share|shares|stock|chart|counter|limited|ltd|industries|motors|power|energy|pharma|bank|finance|finserv|technologies|tech|steel|cement|infra|enterprises|corrected|rallied|broke\s+out|regained)\b/gi;
+  while ((m = beforeTriggerRegex.exec(combinedSpeech)) !== null && dynamicCandidates.size < 16) {
+    addCandidate(m[1]);
+  }
+
+  const properNounRegex = /\b([A-Z][a-zA-Z&]{2,}(?:\s+[A-Z][a-zA-Z&]{2,}){0,1})\b/g;
+  while ((m = properNounRegex.exec(englishText || '')) !== null && dynamicCandidates.size < 20) {
+    addCandidate(m[1]);
+  }
+
+  // Frequency-ranked non-stopword 1-word and 2-word phrases from speech & title
   const freq = new Map();
   const tokens = `${cleanTitle} ${combinedSpeech}`
     .replace(/[^a-zA-Z0-9&\s]/g, ' ')
@@ -1064,14 +1329,12 @@ async function detectStockFromText(title, description, englishText, author = '',
     .filter((w) => w.length >= 3 && !/^\d+$/.test(w));
 
   for (let i = 0; i < tokens.length; i++) {
-    const w1 = tokens[i];
-    const l1 = w1.toLowerCase();
+    const l1 = tokens[i].toLowerCase();
     if (!STOP_WORDS.has(l1) && l1 !== authorLower) {
       freq.set(l1, (freq.get(l1) || 0) + 1);
     }
     if (i + 1 < tokens.length) {
-      const w2 = tokens[i + 1];
-      const l2 = w2.toLowerCase();
+      const l2 = tokens[i + 1].toLowerCase();
       if (!STOP_WORDS.has(l1) && !STOP_WORDS.has(l2)) {
         const bg = `${l1} ${l2}`;
         if (bg !== authorLower) freq.set(bg, (freq.get(bg) || 0) + 1);
@@ -1082,22 +1345,107 @@ async function detectStockFromText(title, description, englishText, author = '',
   const topRepeated = [...freq.entries()]
     .filter(([, count]) => count >= 2)
     .sort((a, b) => b[1] - a[1] || b[0].length - a[0].length)
-    .slice(0, 10)
+    .slice(0, 6)
     .map(([phrase]) => phrase);
 
   for (const phrase of topRepeated) {
-    const yahooResolved = await searchYahooSymbol(phrase, { indianOnly: true, requireNameOverlap: true });
-    if (yahooResolved) return yahooResolved;
+    addCandidate(phrase);
   }
 
-  // 7. Indices mentioned in spoken transcript or clean title (only if no individual company was resolved)
-  for (const item of indexStocks) {
-    if (item.keywords.some((kw) => matchesKeyword(transcriptLower, kw))) return item;
-  }
-  for (const item of indexStocks) {
-    if (item.keywords.some((kw) => matchesKeyword(cleanTitle.toLowerCase(), kw))) return item;
+  // Resolve top unique dynamic candidates against Yahoo Finance Search
+  const resolvedDynamic = await Promise.all(
+    [...dynamicCandidates].slice(0, 8).map((cand) =>
+      searchYahooSymbol(cand, { indianOnly: true, requireNameOverlap: true })
+    )
+  );
+
+  for (const yahooStock of resolvedDynamic) {
+    if (!yahooStock) continue;
+    const entry = ensureEntry(yahooStock);
+    const kws = buildDynamicSearchKeywords(yahooStock);
+    const itemWithKws = { ...yahooStock, keywords: kws };
+    entry.transcriptMentions = Math.max(
+      entry.transcriptMentions,
+      countStockMentionsInText(engLower, itemWithKws),
+      countStockMentionsInText(origLower, itemWithKws)
+    );
+    entry.titleMentions = Math.max(entry.titleMentions, countStockMentionsInText(titleLower, itemWithKws));
+    entry.descMentions = Math.max(entry.descMentions, countStockMentionsInText(descLower, itemWithKws));
+    if (
+      entry.transcriptMentions === 0 &&
+      entry.titleMentions === 0 &&
+      entry.descMentions === 0 &&
+      entry.hashtagMentions === 0
+    ) {
+      // Matched via title segment or trigger phrase without exact token count
+      entry.transcriptMentions = 1;
+    }
   }
 
+  // 4. Score, rank (transcript mentions strictly above title-only mentions), and compute confidence scores
+  const scored = [...mentionMap.values()].map((entry) => {
+    const score =
+      entry.transcriptMentions * 10 +
+      entry.titleMentions * 3 +
+      entry.hashtagMentions * 2 +
+      entry.descMentions * 1;
+    const totalMentions =
+      entry.transcriptMentions + entry.titleMentions + entry.hashtagMentions + entry.descMentions;
+    return {
+      ...entry,
+      score,
+      totalMentions,
+    };
+  });
+
+  if (scored.length > 0) {
+    scored.sort((a, b) => {
+      const aHasTx = a.transcriptMentions > 0 ? 1 : 0;
+      const bHasTx = b.transcriptMentions > 0 ? 1 : 0;
+      if (bHasTx !== aHasTx) return bHasTx - aHasTx;
+      if (b.score !== a.score) return b.score - a.score;
+      if (b.transcriptMentions !== a.transcriptMentions) {
+        return b.transcriptMentions - a.transcriptMentions;
+      }
+      if (b.totalMentions !== a.totalMentions) return b.totalMentions - a.totalMentions;
+      if (a.isIndex !== b.isIndex) return a.isIndex ? 1 : -1;
+      return 0;
+    });
+
+    const totalScore = scored.reduce((sum, s) => sum + s.score, 0) || 1;
+    const detectedStocks = scored.map((s) => {
+      const dominance = s.score / totalScore;
+      const strength = Math.min(
+        1,
+        s.transcriptMentions * 0.18 + s.titleMentions * 0.08 + s.hashtagMentions * 0.06 + s.descMentions * 0.04
+      );
+      const confidence = Number(Math.min(0.99, Math.max(0.1, dominance * 0.6 + strength * 0.4)).toFixed(2));
+      return {
+        stockId: s.stock.stockId,
+        name: s.stock.name,
+        symbol: s.stock.symbol,
+        yahoo: s.stock.yahoo,
+        transcriptMentions: s.transcriptMentions,
+        titleMentions: s.titleMentions,
+        hashtagMentions: s.hashtagMentions,
+        descMentions: s.descMentions,
+        totalMentions: s.totalMentions,
+        score: s.score,
+        confidence,
+      };
+    });
+
+    const primaryEntry = scored[0];
+    const primarySummary = detectedStocks[0];
+    return {
+      ...primaryEntry.stock,
+      confidence: primarySummary.confidence,
+      primaryStock: primarySummary,
+      detectedStocks,
+    };
+  }
+
+  // 5. Fallback if no stock or index was detected
   const candidate = segments[0] || '';
   const words = candidate.split(/\s+/).filter(Boolean).slice(0, 3).join(' ');
   const isInvalidFallback =
@@ -1111,13 +1459,32 @@ async function detectStockFromText(title, description, englishText, author = '',
       .toUpperCase()
       .replace(/[^A-Z0-9]/g, '')
       .slice(0, 10) || 'STOCK';
-  return {
+  const fallbackStock = {
     stockId: symbol,
     name: fallbackName,
     symbol,
     yahoo: `${symbol}.NS`,
     unitPrefix: '₹',
     keywords: [],
+  };
+  const fallbackSummary = {
+    stockId: fallbackStock.stockId,
+    name: fallbackStock.name,
+    symbol: fallbackStock.symbol,
+    yahoo: fallbackStock.yahoo,
+    transcriptMentions: 0,
+    titleMentions: 0,
+    hashtagMentions: 0,
+    descMentions: 0,
+    totalMentions: 0,
+    score: 0,
+    confidence: 0.1,
+  };
+  return {
+    ...fallbackStock,
+    confidence: 0.1,
+    primaryStock: fallbackSummary,
+    detectedStocks: [],
   };
 }
 
@@ -1547,6 +1914,35 @@ export async function handleRequest(req, res) {
             stockName: resolved.name,
             symbol: resolved.symbol,
             unitPrefix: resolved.unitPrefix,
+            primaryStock: {
+              stockId: resolved.stockId,
+              name: resolved.name,
+              symbol: resolved.symbol,
+              yahoo: resolved.yahoo,
+              transcriptMentions: 0,
+              titleMentions: 1,
+              hashtagMentions: 0,
+              descMentions: 0,
+              totalMentions: 1,
+              score: 3,
+              confidence: 1,
+            },
+            stockConfidence: 1,
+            detectedStocks: [
+              {
+                stockId: resolved.stockId,
+                name: resolved.name,
+                symbol: resolved.symbol,
+                yahoo: resolved.yahoo,
+                transcriptMentions: 0,
+                titleMentions: 1,
+                hashtagMentions: 0,
+                descMentions: 0,
+                totalMentions: 1,
+                score: 3,
+                confidence: 1,
+              },
+            ],
             priceSeries: priceBundle.prices,
             priceSource: priceBundle.source,
             originalTranscript: '',
@@ -1682,25 +2078,33 @@ export async function handleRequest(req, res) {
         transcriptionMethod = 'OpenAI Whisper AI (Direct Video URL)';
         whisperUsed = true;
       } else {
+        const audioSources = meta.audioCandidates?.length
+          ? meta.audioCandidates
+          : meta.audioUrl
+          ? [{ url: meta.audioUrl, mime: meta.audioMime, userAgent: meta.audioUserAgent }]
+          : [];
+        let whisperAttempted = false;
+
+        const tryWhisperFallback = async (methodLabel) => {
+          whisperAttempted = true;
+          const audio = await downloadAudioBuffer(audioSources, meta.audioMime, meta.audioUserAgent);
+          const w = await callWhisperTranscribeAndTranslate(
+            audio.buffer,
+            audio.mime,
+            audio.ext,
+            whisperApiKey
+          );
+          originalTranscript = w.originalText;
+          englishTranslation = w.englishText;
+          detectedLanguage = w.detectedLanguage;
+          transcriptionMethod = methodLabel;
+          whisperUsed = true;
+        };
+
         // Path B: If Whisper API key is active & preferred, run Whisper AI on YouTube audio first
-        if (preferWhisper && whisperApiKey && meta.audioUrl) {
+        if (preferWhisper && whisperApiKey && audioSources.length > 0) {
           try {
-            const audio = await downloadAudioBuffer(
-              meta.audioUrl,
-              meta.audioMime,
-              meta.audioUserAgent
-            );
-            const w = await callWhisperTranscribeAndTranslate(
-              audio.buffer,
-              audio.mime,
-              audio.ext,
-              whisperApiKey
-            );
-            originalTranscript = w.originalText;
-            englishTranslation = w.englishText;
-            detectedLanguage = w.detectedLanguage;
-            transcriptionMethod = 'OpenAI Whisper AI (YouTube Audio)';
-            whisperUsed = true;
+            await tryWhisperFallback('OpenAI Whisper AI (YouTube Audio)');
           } catch (err) {
             transcriptionError = err instanceof Error ? err.message : String(err);
           }
@@ -1725,25 +2129,10 @@ export async function handleRequest(req, res) {
           }
         }
 
-        // Path D: If captions failed and Whisper wasn't tried yet but key is present, run Whisper now
-        if (!originalTranscript && !preferWhisper && whisperApiKey && meta.audioUrl) {
+        // Path D: If captions failed and Whisper wasn't tried yet (or had no URLs earlier), run Whisper now
+        if (!originalTranscript && !whisperAttempted && whisperApiKey && audioSources.length > 0) {
           try {
-            const audio = await downloadAudioBuffer(
-              meta.audioUrl,
-              meta.audioMime,
-              meta.audioUserAgent
-            );
-            const w = await callWhisperTranscribeAndTranslate(
-              audio.buffer,
-              audio.mime,
-              audio.ext,
-              whisperApiKey
-            );
-            originalTranscript = w.originalText;
-            englishTranslation = w.englishText;
-            detectedLanguage = w.detectedLanguage;
-            transcriptionMethod = 'OpenAI Whisper AI (Caption Fallback)';
-            whisperUsed = true;
+            await tryWhisperFallback('OpenAI Whisper AI (Caption Fallback)');
           } catch (err) {
             transcriptionError = err instanceof Error ? err.message : String(err);
           }
@@ -1753,14 +2142,15 @@ export async function handleRequest(req, res) {
         const supadataKey = (process.env.SUPADATA_API_KEY || '').trim();
         if (!originalTranscript && supadataKey && videoId) {
           try {
-            const sdRes = await fetch(
+            const sdRes = await fetchWithRetry(
               `https://api.supadata.ai/v1/youtube/transcript?videoId=${encodeURIComponent(videoId)}&text=true`,
-              { headers: { 'x-api-key': supadataKey } }
+              { headers: { 'x-api-key': supadataKey } },
+              { retries: 1, timeoutMs: 12000 }
             );
             if (sdRes.ok) {
               const sdJson = await sdRes.json();
               const sdText = typeof sdJson?.content === 'string' ? sdJson.content.trim() : '';
-              if (sdText.length > 15) {
+              if (sdText.length > 5) {
                 originalTranscript = sdText;
                 detectedLanguage = sdJson?.lang || 'auto';
                 englishTranslation = await translateTextToEnglish(
@@ -1890,6 +2280,21 @@ export async function handleRequest(req, res) {
           stockName: finalStockName,
           symbol: finalSymbol,
           unitPrefix: detectedStock.unitPrefix,
+          primaryStock: detectedStock.primaryStock || {
+            stockId: detectedStock.stockId,
+            name: finalStockName,
+            symbol: finalSymbol,
+            yahoo: detectedStock.yahoo,
+            transcriptMentions: 0,
+            titleMentions: 0,
+            hashtagMentions: 0,
+            descMentions: 0,
+            totalMentions: 0,
+            score: 0,
+            confidence: detectedStock.confidence ?? 0.5,
+          },
+          stockConfidence: detectedStock.confidence ?? 0.5,
+          detectedStocks: detectedStock.detectedStocks || [],
           priceSeries: priceBundle.prices,
           priceSource: priceBundle.source,
           originalTranscript,
