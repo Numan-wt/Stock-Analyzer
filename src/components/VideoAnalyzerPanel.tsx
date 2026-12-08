@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Area,
   CartesianGrid,
@@ -16,23 +16,46 @@ import {
   AlertTriangle,
   AudioLines,
   CheckCircle2,
+  FileVideo,
   Languages,
   Link2,
   Loader2,
+  Play,
   ShieldCheck,
   TrendingUp,
+  Upload,
+  Volume2,
 } from 'lucide-react';
 import { AnalystRecommendation, PricePoint, StockSeries } from '../types/dashboard';
 import { formatPrice, getActionStyle } from '../utils/formatters';
+
+export interface TranscriptWord {
+  text: string;
+  start: number;
+  end: number;
+}
+
+export interface TranscriptSegment {
+  id: number;
+  start: number;
+  end: number;
+  originalText: string;
+  englishText: string;
+  words?: TranscriptWord[];
+}
 
 export interface AnalyzedVideoPayload {
   recommendation: AnalystRecommendation;
   stockSeries: StockSeries;
   priceSource: string;
+  marketDataAvailable: boolean;
+  priceError?: string | null;
   originalTranscript: string;
   englishTranslation: string;
   detectedLanguage: string;
   transcriptionMethod: string;
+  transcriptSource?: string;
+  transcriptSegments?: TranscriptSegment[];
   whisperUsed: boolean;
   transcriptionError?: string;
   elapsedMs?: number;
@@ -80,10 +103,14 @@ export function buildRecommendationFromApi(data: {
   unitPrefix: string;
   priceSeries: PricePoint[];
   priceSource: string;
+  marketDataAvailable?: boolean;
+  priceError?: string | null;
   originalTranscript: string;
   englishTranslation: string;
   detectedLanguage: string;
   transcriptionMethod: string;
+  transcriptSource?: string;
+  transcriptSegments?: TranscriptSegment[];
   whisperUsed: boolean;
   transcriptionError?: string;
   elapsedMs?: number;
@@ -210,10 +237,14 @@ export function buildRecommendationFromApi(data: {
     recommendation: rec,
     stockSeries,
     priceSource: data.priceSource,
+    marketDataAvailable: data.marketDataAvailable ?? prices.length > 0,
+    priceError: data.priceError ?? null,
     originalTranscript: data.originalTranscript,
     englishTranslation: data.englishTranslation,
     detectedLanguage: data.detectedLanguage,
-    transcriptionMethod: data.transcriptionMethod,
+    transcriptionMethod: data.transcriptSource || data.transcriptionMethod,
+    transcriptSource: data.transcriptSource || data.transcriptionMethod,
+    transcriptSegments: Array.isArray(data.transcriptSegments) ? data.transcriptSegments : [],
     whisperUsed: data.whisperUsed,
     transcriptionError: data.transcriptionError,
     elapsedMs: data.elapsedMs,
@@ -226,9 +257,17 @@ export function buildRecommendationFromApi(data: {
 /** Dedicated self-contained graph rendered for the current searched video / stock */
 const DedicatedVideoPlot: React.FC<{ payload: AnalyzedVideoPayload }> = ({ payload }) => {
   const { recommendation: rec, stockSeries } = payload;
+  const hasMarketData = payload.marketDataAvailable && stockSeries.prices.length > 0;
 
   const { chartData, yDomain, perfEndIso } = useMemo(() => {
     const prices = stockSeries.prices;
+    if (prices.length === 0) {
+      return {
+        chartData: [],
+        yDomain: [0, 100] as [number, number],
+        perfEndIso: rec.chartDate,
+      };
+    }
     const anchor = rec.chartDate;
     const startWindow = addDays(anchor, -45);
     const endWindow = addDays(anchor, 45);
@@ -315,6 +354,18 @@ const DedicatedVideoPlot: React.FC<{ payload: AnalyzedVideoPayload }> = ({ paylo
           {style.arrowSymbol} {rec.actionLabel}
         </span>
       </div>
+      {!hasMarketData ? (
+        <div className="flex h-[220px] flex-col items-center justify-center rounded-lg border border-dashed border-amber-300 bg-amber-50/70 px-4 text-center">
+          <AlertTriangle className="mb-2 h-6 w-6 text-amber-600" />
+          <div className="text-xs font-bold text-amber-950">
+            Market Data Unavailable for {rec.stockName} ({stockSeries.symbol})
+          </div>
+          <p className="mt-1 max-w-md text-[11px] text-amber-800">
+            {payload.priceError ||
+              'Live Yahoo Finance historical prices could not be retrieved after retries.'}
+          </p>
+        </div>
+      ) : (
       <div className="h-[220px] w-full">
         <ResponsiveContainer width="100%" height="100%">
           <ComposedChart data={chartData} margin={{ top: 14, right: 12, left: 0, bottom: 4 }}>
@@ -404,6 +455,391 @@ const DedicatedVideoPlot: React.FC<{ payload: AnalyzedVideoPayload }> = ({ paylo
           </ComposedChart>
         </ResponsiveContainer>
       </div>
+      )}
+    </div>
+  );
+};
+
+interface YTPlayerInstance {
+  destroy?: () => void;
+  getCurrentTime?: () => number;
+  seekTo?: (seconds: number, allowSeekAhead?: boolean) => void;
+  playVideo?: () => void;
+}
+
+declare global {
+  interface Window {
+    YT?: {
+      Player: new (
+        element: HTMLElement | string,
+        options: {
+          videoId: string;
+          playerVars?: Record<string, string | number>;
+          events?: {
+            onReady?: (e: { target: YTPlayerInstance }) => void;
+            onStateChange?: (e: { data: number }) => void;
+            onError?: () => void;
+          };
+        }
+      ) => YTPlayerInstance;
+    };
+    onYouTubeIframeAPIReady?: () => void;
+  }
+}
+
+let ytApiPromise: Promise<void> | null = null;
+function loadYouTubeIframeApi(): Promise<void> {
+  if (typeof window === 'undefined') return Promise.resolve();
+  if (window.YT?.Player) return Promise.resolve();
+  if (ytApiPromise) return ytApiPromise;
+
+  ytApiPromise = new Promise((resolve) => {
+    const prevReady = window.onYouTubeIframeAPIReady;
+    window.onYouTubeIframeAPIReady = () => {
+      prevReady?.();
+      resolve();
+    };
+    const existing = document.querySelector('script[src="https://www.youtube.com/iframe_api"]');
+    if (!existing) {
+      const script = document.createElement('script');
+      script.src = 'https://www.youtube.com/iframe_api';
+      script.async = true;
+      document.head.appendChild(script);
+    }
+  });
+  return ytApiPromise;
+}
+
+function formatSec(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
+  const whole = Math.floor(seconds);
+  const mins = Math.floor(whole / 60);
+  const secs = whole % 60;
+  return `${mins}:${secs.toString().padStart(2, '0')}`;
+}
+
+interface SyncedMediaTranscriptProps {
+  mediaKind: 'youtube' | 'mp4' | 'mp3';
+  videoId?: string;
+  mediaUrl?: string | null;
+  mediaLabel?: string;
+  originalTranscript: string;
+  englishTranslation: string;
+  segments: TranscriptSegment[];
+}
+
+const SyncedMediaTranscript: React.FC<SyncedMediaTranscriptProps> = ({
+  mediaKind,
+  videoId,
+  mediaUrl,
+  mediaLabel,
+  originalTranscript,
+  englishTranslation,
+  segments,
+}) => {
+  const [currentTime, setCurrentTime] = useState(0);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [autoScroll, setAutoScroll] = useState(true);
+  const [ytError, setYtError] = useState(false);
+
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const ytContainerRef = useRef<HTMLDivElement | null>(null);
+  const ytPlayerRef = useRef<YTPlayerInstance | null>(null);
+
+  const origScrollRef = useRef<HTMLDivElement | null>(null);
+  const transScrollRef = useRef<HTMLDivElement | null>(null);
+  const origSegRefs = useRef<Record<number, HTMLDivElement | null>>({});
+  const transSegRefs = useRef<Record<number, HTMLDivElement | null>>({});
+
+  useEffect(() => {
+    setCurrentTime(0);
+    setIsPlaying(false);
+    setYtError(false);
+  }, [mediaKind, videoId, mediaUrl]);
+
+  useEffect(() => {
+    if (mediaKind !== 'youtube' || !videoId) return;
+    let cancelled = false;
+    let pollTimer: number | null = null;
+
+    loadYouTubeIframeApi().then(() => {
+      if (cancelled || !ytContainerRef.current || !window.YT?.Player) return;
+      ytContainerRef.current.innerHTML = '';
+      const host = document.createElement('div');
+      host.className = 'h-full w-full';
+      ytContainerRef.current.appendChild(host);
+
+      ytPlayerRef.current = new window.YT.Player(host, {
+        videoId,
+        playerVars: { rel: 0, modestbranding: 1, playsinline: 1 },
+        events: {
+          onStateChange: (ev) => {
+            if (cancelled) return;
+            const playing = ev.data === 1;
+            setIsPlaying(playing);
+            const t = ytPlayerRef.current?.getCurrentTime?.();
+            if (typeof t === 'number' && Number.isFinite(t)) setCurrentTime(t);
+          },
+          onError: () => {
+            if (!cancelled) setYtError(true);
+          },
+        },
+      });
+
+      pollTimer = window.setInterval(() => {
+        const t = ytPlayerRef.current?.getCurrentTime?.();
+        if (typeof t === 'number' && Number.isFinite(t)) {
+          setCurrentTime(t);
+        }
+      }, 160);
+    });
+
+    return () => {
+      cancelled = true;
+      if (pollTimer !== null) window.clearInterval(pollTimer);
+      try {
+        ytPlayerRef.current?.destroy?.();
+      } catch {
+        // ignore cleanup error
+      }
+      ytPlayerRef.current = null;
+    };
+  }, [mediaKind, videoId]);
+
+  const seekToTime = (sec: number) => {
+    const target = Math.max(0, sec);
+    setCurrentTime(target);
+    if (mediaKind === 'youtube' && ytPlayerRef.current?.seekTo) {
+      ytPlayerRef.current.seekTo(target, true);
+      ytPlayerRef.current.playVideo?.();
+      setIsPlaying(true);
+      return;
+    }
+    const el = mediaKind === 'mp4' ? videoRef.current : audioRef.current;
+    if (el) {
+      el.currentTime = target;
+      el.play?.().catch(() => undefined);
+    }
+  };
+
+  const activeSegIdx = useMemo(() => {
+    if (!segments.length) return -1;
+    let idx = -1;
+    for (let i = 0; i < segments.length; i += 1) {
+      const seg = segments[i];
+      if (currentTime >= seg.start && currentTime <= seg.end + 0.12) {
+        return i;
+      }
+      if (currentTime >= seg.start) idx = i;
+    }
+    return currentTime > 0 ? idx : -1;
+  }, [segments, currentTime]);
+
+  useEffect(() => {
+    if (!autoScroll || activeSegIdx < 0) return;
+    const scrollBox = (box: HTMLDivElement | null, el: HTMLDivElement | null | undefined) => {
+      if (!box || !el) return;
+      const top = Math.max(0, el.offsetTop - box.offsetTop - box.clientHeight / 3);
+      box.scrollTo({ top, behavior: 'smooth' });
+    };
+    scrollBox(origScrollRef.current, origSegRefs.current[activeSegIdx]);
+    scrollBox(transScrollRef.current, transSegRefs.current[activeSegIdx]);
+  }, [activeSegIdx, autoScroll]);
+
+  const hasWordTimings = useMemo(
+    () => segments.some((s) => Array.isArray(s.words) && s.words.length > 0),
+    [segments]
+  );
+
+  return (
+    <div className="grid grid-cols-1 gap-3 lg:grid-cols-12">
+      {/* Side-by-side Left: Media Player */}
+      <div className="rounded-xl border border-slate-200 bg-white p-3 lg:col-span-5">
+        <div className="mb-2 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-700">
+            <Play className="h-3.5 w-3.5 text-emerald-600" />
+            Synced {mediaKind === 'youtube' ? 'YouTube Player' : mediaKind === 'mp3' ? 'MP3 Audio' : 'MP4 Video'}
+          </div>
+          <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-700">
+            {formatSec(currentTime)}
+            {isPlaying ? ' • Playing' : ''}
+          </span>
+        </div>
+
+        {mediaKind === 'youtube' && videoId ? (
+          ytError ? (
+            <div className="flex aspect-video items-center justify-center rounded-lg border border-amber-200 bg-amber-50 p-4 text-center text-xs text-amber-800">
+              YouTube playback embed was blocked for this video, but transcript timestamps below remain viewable.
+            </div>
+          ) : (
+            <div
+              ref={ytContainerRef}
+              className="aspect-video w-full overflow-hidden rounded-lg bg-slate-900"
+            />
+          )
+        ) : mediaKind === 'mp4' && mediaUrl ? (
+          <video
+            ref={videoRef}
+            src={mediaUrl}
+            controls
+            onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+            onPlay={() => setIsPlaying(true)}
+            onPause={() => setIsPlaying(false)}
+            className="aspect-video w-full rounded-lg bg-slate-950"
+          />
+        ) : mediaKind === 'mp3' && mediaUrl ? (
+          <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+            <div className="mb-2 flex items-center gap-2 text-xs font-medium text-slate-700">
+              <Volume2 className="h-4 w-4 text-sky-600" />
+              <span className="truncate">{mediaLabel || 'Uploaded Audio (.mp3)'}</span>
+            </div>
+            <audio
+              ref={audioRef}
+              src={mediaUrl}
+              controls
+              onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+              onPlay={() => setIsPlaying(true)}
+              onPause={() => setIsPlaying(false)}
+              className="w-full"
+            />
+          </div>
+        ) : (
+          <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600">
+            Media player unavailable for this source.
+          </div>
+        )}
+
+        <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+          <span>
+            {segments.length > 0
+              ? `Click any ${hasWordTimings ? 'word or line' : 'line'} to seek`
+              : 'Timestamped segments unavailable for this source'}
+          </span>
+          <label className="inline-flex cursor-pointer items-center gap-1.5 font-medium text-slate-700">
+            <input
+              type="checkbox"
+              checked={autoScroll}
+              onChange={(e) => setAutoScroll(e.target.checked)}
+              className="h-3.5 w-3.5 rounded border-slate-300 text-emerald-600"
+            />
+            Auto-scroll
+          </label>
+        </div>
+      </div>
+
+      {/* Side-by-side Right: Synchronized Original + Translated Transcripts */}
+      <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:col-span-7">
+        <div className="rounded-xl border border-slate-200 bg-white p-3">
+          <div className="mb-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+            Original Audio / Caption Transcript
+          </div>
+          <div
+            ref={origScrollRef}
+            className="max-h-64 space-y-1.5 overflow-y-auto pr-1 text-xs leading-relaxed text-slate-700"
+          >
+            {segments.length > 0 ? (
+              segments.map((seg, idx) => {
+                const isActiveSeg = idx === activeSegIdx;
+                const words = Array.isArray(seg.words) && seg.words.length > 0 ? seg.words : null;
+                return (
+                  <div
+                    key={seg.id ?? idx}
+                    ref={(el) => {
+                      origSegRefs.current[idx] = el;
+                    }}
+                    onClick={() => !words && seekToTime(seg.start)}
+                    className={`rounded-md px-2 py-1 transition ${
+                      words
+                        ? isActiveSeg
+                          ? 'bg-sky-50/80 ring-1 ring-sky-200'
+                          : 'hover:bg-slate-50'
+                        : isActiveSeg
+                          ? 'cursor-pointer bg-amber-100/90 font-medium text-slate-950 ring-1 ring-amber-300'
+                          : 'cursor-pointer hover:bg-slate-50'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        seekToTime(seg.start);
+                      }}
+                      className="mr-1.5 font-mono text-[10px] text-slate-400 hover:text-sky-600"
+                    >
+                      [{formatSec(seg.start)}]
+                    </button>
+                    {words ? (
+                      words.map((w, wIdx) => {
+                        const isActiveWord =
+                          currentTime >= w.start && currentTime <= w.end + 0.08;
+                        return (
+                          <span
+                            key={wIdx}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              seekToTime(w.start);
+                            }}
+                            className={`mr-1 inline-block cursor-pointer rounded px-0.5 transition ${
+                              isActiveWord
+                                ? 'bg-amber-200 font-semibold text-slate-950'
+                                : 'hover:bg-slate-200/70'
+                            }`}
+                          >
+                            {w.text}
+                          </span>
+                        );
+                      })
+                    ) : (
+                      <span>{seg.originalText}</span>
+                    )}
+                  </div>
+                );
+              })
+            ) : (
+              <p>{originalTranscript || 'No transcript text available.'}</p>
+            )}
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-slate-200 bg-white p-3">
+          <div className="mb-1.5 flex items-center gap-1 text-[11px] font-bold uppercase tracking-wider text-sky-700">
+            <Languages className="h-3.5 w-3.5" />
+            Translated English Text
+          </div>
+          <div
+            ref={transScrollRef}
+            className="max-h-64 space-y-1.5 overflow-y-auto pr-1 text-xs leading-relaxed text-slate-800"
+          >
+            {segments.length > 0 ? (
+              segments.map((seg, idx) => {
+                const isActiveSeg = idx === activeSegIdx;
+                return (
+                  <div
+                    key={seg.id ?? idx}
+                    ref={(el) => {
+                      transSegRefs.current[idx] = el;
+                    }}
+                    onClick={() => seekToTime(seg.start)}
+                    className={`cursor-pointer rounded-md px-2 py-1 transition ${
+                      isActiveSeg
+                        ? 'bg-amber-100/90 font-medium text-slate-950 ring-1 ring-amber-300'
+                        : 'hover:bg-slate-50'
+                    }`}
+                  >
+                    <span className="mr-1.5 font-mono text-[10px] text-slate-400">
+                      [{formatSec(seg.start)}]
+                    </span>
+                    <span>{seg.englishText || seg.originalText}</span>
+                  </div>
+                );
+              })
+            ) : (
+              <p>{englishTranslation || 'No translated text available.'}</p>
+            )}
+          </div>
+        </div>
+      </div>
     </div>
   );
 };
@@ -414,8 +850,41 @@ export const VideoAnalyzerPanel: React.FC<VideoAnalyzerPanelProps> = ({
 }) => {
   const [videoUrl, setVideoUrl] = useState('');
   const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
+  const [uploadStage, setUploadStage] = useState<string>('');
+  const [selectedMp4Name, setSelectedMp4Name] = useState<string>('');
+  const [mediaKind, setMediaKind] = useState<'youtube' | 'mp4' | 'mp3' | null>(null);
+  const [mediaPreviewUrl, setMediaPreviewUrl] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
   const [lastResult, setLastResult] = useState<AnalyzedVideoPayload | null>(null);
+  const mp4InputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (mediaPreviewUrl) URL.revokeObjectURL(mediaPreviewUrl);
+    };
+  }, [mediaPreviewUrl]);
+
+  const parseApiPayload = (rawText: string, status: number, fallbackError: string) => {
+    const trimmed = rawText.trim();
+    if (!trimmed) {
+      throw new Error(
+        `Backend server returned an empty response (HTTP ${status}). Make sure the API server is running or try again.`
+      );
+    }
+    let json: Record<string, unknown>;
+    try {
+      json = JSON.parse(trimmed) as Record<string, unknown>;
+    } catch {
+      throw new Error(`Backend returned a non-JSON response (HTTP ${status}).`);
+    }
+    if (status < 200 || status >= 300) {
+      throw new Error(
+        typeof json.error === 'string' && json.error ? json.error : fallbackError
+      );
+    }
+    return json as Parameters<typeof buildRecommendationFromApi>[0];
+  };
 
   const runAnalysis = async (opts?: { overrideUrl?: string }) => {
     const targetInput = (opts?.overrideUrl ?? videoUrl).trim();
@@ -436,12 +905,19 @@ export const VideoAnalyzerPanel: React.FC<VideoAnalyzerPanelProps> = ({
         }),
       });
 
-      const json = await response.json();
-      if (!response.ok) {
-        throw new Error(json.error || 'Failed to analyze video');
-      }
+      const rawText = await response.text();
+      const json = parseApiPayload(rawText, response.status, 'Failed to analyze video');
 
       const payload = buildRecommendationFromApi(json);
+      if (mediaPreviewUrl) {
+        URL.revokeObjectURL(mediaPreviewUrl);
+        setMediaPreviewUrl(null);
+      }
+      setSelectedMp4Name('');
+      const hasPlayableYt =
+        /^[a-zA-Z0-9_-]{11}$/.test(payload.recommendation.youtubeId || '') &&
+        payload.transcriptionMethod !== 'Direct Stock Lookup';
+      setMediaKind(hasPlayableYt ? 'youtube' : null);
       setLastResult(payload);
       onVideoAnalyzed(payload);
     } catch (err) {
@@ -466,6 +942,83 @@ export const VideoAnalyzerPanel: React.FC<VideoAnalyzerPanelProps> = ({
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     runAnalysis();
+  };
+
+  const handleMp4Selected = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    const isMp3 = /\.mp3$/i.test(file.name) || file.type === 'audio/mpeg' || file.type === 'audio/mp3';
+    const isMp4 = /\.mp4$/i.test(file.name) || file.type === 'video/mp4';
+    if (!isMp4 && !isMp3) {
+      setErrorMsg('Please select a valid .mp4 video or .mp3 audio file.');
+      return;
+    }
+
+    const maxBytes = 100 * 1024 * 1024;
+    if (file.size > maxBytes) {
+      setErrorMsg('Media file exceeds the 100 MB upload limit.');
+      return;
+    }
+
+    if (mediaPreviewUrl) {
+      URL.revokeObjectURL(mediaPreviewUrl);
+    }
+    const objectUrl = URL.createObjectURL(file);
+    setMediaPreviewUrl(objectUrl);
+    setMediaKind(isMp3 ? 'mp3' : 'mp4');
+    setSelectedMp4Name(file.name);
+    setErrorMsg('');
+    setIsAnalyzing(true);
+    setUploadProgress(0);
+    setUploadStage(isMp3 ? 'Uploading MP3...' : 'Uploading MP4...');
+
+    const formData = new FormData();
+    formData.append('file', file, file.name);
+
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/analyze-mp4');
+
+    xhr.upload.onprogress = (evt) => {
+      if (evt.lengthComputable && evt.total > 0) {
+        const pct = Math.min(100, Math.round((evt.loaded / evt.total) * 100));
+        setUploadProgress(pct);
+        if (pct >= 100) {
+          setUploadStage(isMp3 ? 'Transcribing MP3 audio...' : 'Extracting audio & transcribing...');
+        }
+      }
+    };
+
+    xhr.onload = () => {
+      try {
+        const json = parseApiPayload(
+          xhr.responseText || '',
+          xhr.status,
+          `${isMp3 ? 'MP3' : 'MP4'} analysis failed (HTTP ${xhr.status})`
+        );
+        const payload = buildRecommendationFromApi(json);
+        setLastResult(payload);
+        onVideoAnalyzed(payload);
+      } catch (err) {
+        setErrorMsg(
+          err instanceof Error ? err.message : `Failed to process uploaded ${isMp3 ? 'MP3' : 'MP4'} file.`
+        );
+      } finally {
+        setIsAnalyzing(false);
+        setUploadProgress(null);
+        setUploadStage('');
+      }
+    };
+
+    xhr.onerror = () => {
+      setErrorMsg(`Network error while uploading ${isMp3 ? 'MP3' : 'MP4'} file. Make sure the backend server is running.`);
+      setIsAnalyzing(false);
+      setUploadProgress(null);
+      setUploadStage('');
+    };
+
+    xhr.send(formData);
   };
 
   return (
@@ -494,7 +1047,7 @@ export const VideoAnalyzerPanel: React.FC<VideoAnalyzerPanelProps> = ({
 
       {/* Input Form */}
       <form onSubmit={handleSubmit} className="mt-4 grid grid-cols-1 gap-3 lg:grid-cols-12">
-        <div className="lg:col-span-10">
+        <div className="lg:col-span-8">
           <label className="mb-1 block text-xs font-semibold text-slate-700">
             YouTube Video URL or Stock / NIFTY Name
           </label>
@@ -516,7 +1069,7 @@ export const VideoAnalyzerPanel: React.FC<VideoAnalyzerPanelProps> = ({
             disabled={isAnalyzing}
             className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-700 disabled:opacity-60 cursor-pointer"
           >
-            {isAnalyzing ? (
+            {isAnalyzing && uploadProgress === null ? (
               <>
                 <Loader2 className="h-4 w-4 animate-spin" />
                 Go
@@ -526,7 +1079,49 @@ export const VideoAnalyzerPanel: React.FC<VideoAnalyzerPanelProps> = ({
             )}
           </button>
         </div>
+
+        <div className="flex flex-col justify-end lg:col-span-2">
+          <input
+            ref={mp4InputRef}
+            type="file"
+            accept=".mp4,.mp3,video/mp4,audio/mpeg,audio/mp3"
+            onChange={handleMp4Selected}
+            className="hidden"
+          />
+          <button
+            type="button"
+            disabled={isAnalyzing}
+            onClick={() => mp4InputRef.current?.click()}
+            title="Upload an .mp4 video or .mp3 audio file for Whisper transcription & stock analysis"
+            className="flex w-full items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm font-semibold text-slate-700 shadow-xs transition hover:border-sky-400 hover:bg-sky-50 hover:text-sky-700 disabled:opacity-60 cursor-pointer"
+          >
+            {isAnalyzing && uploadProgress !== null ? (
+              <Loader2 className="h-4 w-4 animate-spin text-sky-600" />
+            ) : (
+              <Upload className="h-4 w-4 text-sky-600" />
+            )}
+            Upload MP4 / MP3
+          </button>
+        </div>
       </form>
+
+      {uploadProgress !== null && (
+        <div className="mt-3 rounded-xl border border-sky-200 bg-sky-50/70 p-3 text-xs text-sky-900">
+          <div className="mb-1.5 flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 font-semibold">
+              <FileVideo className="h-3.5 w-3.5 text-sky-600" />
+              {selectedMp4Name} · {uploadStage}
+            </span>
+            <span className="font-mono-num font-bold">{uploadProgress}%</span>
+          </div>
+          <div className="h-2 w-full overflow-hidden rounded-full bg-sky-200">
+            <div
+              className="h-full rounded-full bg-sky-600 transition-all duration-200"
+              style={{ width: `${uploadProgress}%` }}
+            />
+          </div>
+        </div>
+      )}
 
       {errorMsg && (
         <div className="mt-3 flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-800">
@@ -542,12 +1137,19 @@ export const VideoAnalyzerPanel: React.FC<VideoAnalyzerPanelProps> = ({
             <div className="flex flex-wrap items-center gap-2">
               <span className="inline-flex items-center gap-1 rounded-md bg-emerald-100 px-2 py-0.5 text-[11px] font-bold text-emerald-800">
                 <TrendingUp className="h-3 w-3" />
-                Graph Plotted: {lastResult.stockSeries.name}
+                {lastResult.marketDataAvailable ? 'Graph Plotted:' : 'Stock Detected:'}{' '}
+                {lastResult.stockSeries.name}
               </span>
               <span className="rounded-md bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 ring-1 ring-slate-200">
-                Method: {lastResult.transcriptionMethod}
+                Method: {lastResult.transcriptSource || lastResult.transcriptionMethod}
               </span>
-              <span className="rounded-md bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 ring-1 ring-slate-200">
+              <span
+                className={`rounded-md px-2 py-0.5 text-[11px] font-medium ring-1 ${
+                  lastResult.marketDataAvailable
+                    ? 'bg-white text-slate-700 ring-slate-200'
+                    : 'bg-amber-100 text-amber-900 ring-amber-300'
+                }`}
+              >
                 Prices: {lastResult.priceSource}
               </span>
             </div>
@@ -604,48 +1206,83 @@ export const VideoAnalyzerPanel: React.FC<VideoAnalyzerPanelProps> = ({
           {/* Dedicated Plot for this Input Video / Stock */}
           <DedicatedVideoPlot payload={lastResult} />
 
-          <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
-            <div className="rounded-xl border border-slate-200 bg-white p-3">
-              <div className="mb-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                Original Audio / Caption Transcript
+          {mediaKind ? (
+            <div className="space-y-3">
+              <SyncedMediaTranscript
+                mediaKind={mediaKind}
+                videoId={lastResult.recommendation.youtubeId}
+                mediaUrl={mediaPreviewUrl}
+                mediaLabel={selectedMp4Name}
+                originalTranscript={lastResult.originalTranscript}
+                englishTranslation={lastResult.englishTranslation}
+                segments={lastResult.transcriptSegments || []}
+              />
+              <div className="rounded-xl border border-slate-200 bg-white p-3">
+                <div className="mb-1.5 flex items-center gap-1 text-[11px] font-bold uppercase tracking-wider text-emerald-700">
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                  Signal &amp; Level Checks
+                </div>
+                <ul className="grid grid-cols-1 gap-2 md:grid-cols-2 lg:grid-cols-3">
+                  {lastResult.sanityChecks.map((chk, idx) => (
+                    <li key={idx} className="flex items-start gap-2 text-xs">
+                      {chk.status === 'pass' ? (
+                        <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600" />
+                      ) : (
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
+                      )}
+                      <div>
+                        <div className="font-semibold text-slate-900">{chk.label}</div>
+                        <div className="text-[11px] text-slate-600">{chk.detail}</div>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
               </div>
-              <p className="max-h-36 overflow-y-auto text-xs leading-relaxed text-slate-700">
-                {lastResult.originalTranscript || 'No transcript text available.'}
-              </p>
             </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
+              <div className="rounded-xl border border-slate-200 bg-white p-3">
+                <div className="mb-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                  Original Audio / Caption Transcript
+                </div>
+                <p className="max-h-36 overflow-y-auto text-xs leading-relaxed text-slate-700">
+                  {lastResult.originalTranscript || 'No transcript text available.'}
+                </p>
+              </div>
 
-            <div className="rounded-xl border border-slate-200 bg-white p-3">
-              <div className="mb-1.5 flex items-center gap-1 text-[11px] font-bold uppercase tracking-wider text-sky-700">
-                <Languages className="h-3.5 w-3.5" />
-                Translated English Text
+              <div className="rounded-xl border border-slate-200 bg-white p-3">
+                <div className="mb-1.5 flex items-center gap-1 text-[11px] font-bold uppercase tracking-wider text-sky-700">
+                  <Languages className="h-3.5 w-3.5" />
+                  Translated English Text
+                </div>
+                <p className="max-h-36 overflow-y-auto text-xs leading-relaxed text-slate-800">
+                  {lastResult.englishTranslation || 'No translated text available.'}
+                </p>
               </div>
-              <p className="max-h-36 overflow-y-auto text-xs leading-relaxed text-slate-800">
-                {lastResult.englishTranslation || 'No translated text available.'}
-              </p>
-            </div>
 
-            <div className="rounded-xl border border-slate-200 bg-white p-3">
-              <div className="mb-1.5 flex items-center gap-1 text-[11px] font-bold uppercase tracking-wider text-emerald-700">
-                <ShieldCheck className="h-3.5 w-3.5" />
-                Signal &amp; Level Checks
+              <div className="rounded-xl border border-slate-200 bg-white p-3">
+                <div className="mb-1.5 flex items-center gap-1 text-[11px] font-bold uppercase tracking-wider text-emerald-700">
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                  Signal &amp; Level Checks
+                </div>
+                <ul className="space-y-2">
+                  {lastResult.sanityChecks.map((chk, idx) => (
+                    <li key={idx} className="flex items-start gap-2 text-xs">
+                      {chk.status === 'pass' ? (
+                        <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600" />
+                      ) : (
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
+                      )}
+                      <div>
+                        <div className="font-semibold text-slate-900">{chk.label}</div>
+                        <div className="text-[11px] text-slate-600">{chk.detail}</div>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
               </div>
-              <ul className="space-y-2">
-                {lastResult.sanityChecks.map((chk, idx) => (
-                  <li key={idx} className="flex items-start gap-2 text-xs">
-                    {chk.status === 'pass' ? (
-                      <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600" />
-                    ) : (
-                      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
-                    )}
-                    <div>
-                      <div className="font-semibold text-slate-900">{chk.label}</div>
-                      <div className="text-[11px] text-slate-600">{chk.detail}</div>
-                    </div>
-                  </li>
-                ))}
-              </ul>
             </div>
-          </div>
+          )}
         </div>
       )}
     </section>

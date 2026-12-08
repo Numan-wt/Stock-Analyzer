@@ -215,7 +215,7 @@ export const StockArrowChart: React.FC<StockArrowChartProps> = ({
   const latestPoint = series.prices[series.prices.length - 1];
   const prevPoint = series.prices[series.prices.length - 2] ?? latestPoint;
   const dayDeltaPct =
-    prevPoint && prevPoint.close
+    latestPoint && prevPoint && prevPoint.close
       ? ((latestPoint.close - prevPoint.close) / prevPoint.close) * 100
       : 0;
 
@@ -362,9 +362,9 @@ export const StockArrowChart: React.FC<StockArrowChartProps> = ({
     industry: 'Dynamically Tracked from Video',
     badgeText: series.symbol.slice(0, 3),
     badgeColor: 'from-emerald-500 to-sky-600',
-    currentPrice: latestPoint.close,
+    currentPrice: latestPoint?.close ?? selectedRec?.entryPrice ?? 0,
     changePct: Number(dayDeltaPct.toFixed(2)),
-    businessOverview: `Dynamic chart and recommendation tracking generated for ${series.name} (${series.symbol}) from the analyzed analyst video.`,
+    businessOverview: `Dynamic chart and recommendation tracking generated for ${series.name} (${series.symbol}).`,
     fundamentals: {
       marketCap: 'Live / N/A',
       peRatio: '—',
@@ -373,8 +373,8 @@ export const StockArrowChart: React.FC<StockArrowChartProps> = ({
       revenueGrowth: '—',
     },
     technicals: {
-      rsi14: `${latestPoint.rsi14 ?? 52}`,
-      dma10: formatPrice(latestPoint.dma10, series.unitPrefix),
+      rsi14: `${latestPoint?.rsi14 ?? '—'}`,
+      dma10: latestPoint?.dma10 ? formatPrice(latestPoint.dma10, series.unitPrefix) : 'Unavailable',
       dma50: '—',
       trendSignal: selectedRec?.actionLabel ?? 'Tracked',
       supportResistance: `Tgt: ${selectedRec?.targetLabel ?? '—'}`,
@@ -474,7 +474,7 @@ export const StockArrowChart: React.FC<StockArrowChartProps> = ({
           <div className="flex flex-wrap items-baseline gap-3">
             <h2 className="text-xl font-bold tracking-tight text-slate-900">{series.name}</h2>
             <span className="font-mono-num text-xl font-extrabold text-slate-900">
-              {formatPrice(latestPoint.close, series.unitPrefix)}
+              {latestPoint ? formatPrice(latestPoint.close, series.unitPrefix) : 'Market Data Unavailable'}
             </span>
             <span
               className={`font-mono-num text-xs font-semibold ${dayDeltaPct >= 0 ? 'text-emerald-600' : 'text-rose-600'
@@ -518,6 +518,17 @@ export const StockArrowChart: React.FC<StockArrowChartProps> = ({
         )}
 
         {/* Interactive Chart Canvas */}
+        {series.prices.length === 0 ? (
+          <div className="mt-4 flex h-[410px] flex-col items-center justify-center rounded-xl border border-dashed border-amber-300 bg-amber-50/70 p-6 text-center">
+            <AlertTriangle className="mb-2 h-8 w-8 text-amber-600" />
+            <div className="text-sm font-bold text-amber-950">
+              Market Data Unavailable for {series.name} ({series.symbol})
+            </div>
+            <p className="mt-1 max-w-md text-xs text-amber-800">
+              Live Yahoo Finance historical price data could not be loaded. Simulated fallback charts have been disabled to avoid misleading price data.
+            </p>
+          </div>
+        ) : (
         <div className="relative mt-4 h-[410px] w-full rounded-xl border border-slate-200 bg-slate-50/60 p-2 sm:p-3">
           {visibleRecs.length === 0 && (
             <div className="pointer-events-none absolute left-1/2 top-4 z-10 -translate-x-1/2 rounded-full border border-slate-200 bg-white/95 px-3 py-1 text-xs text-slate-700 shadow-sm">
@@ -824,6 +835,7 @@ export const StockArrowChart: React.FC<StockArrowChartProps> = ({
             </ComposedChart>
           </ResponsiveContainer>
         </div>
+        )}
       </div>
 
       {/* Selected Arrow Recommendation Card + Company Overview Card */}

@@ -1,5 +1,7 @@
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, URL } from 'node:url';
 
@@ -290,39 +292,80 @@ function decodeHtmlEntities(str) {
     .trim();
 }
 
-function parseXmlTranscript(xml) {
-  const segments = [];
-  // Format 3 (<p ...><s>...</s></p> or <p ...>text</p>)
-  const pRegex = /<p\b[^>]*>([\s\S]*?)<\/p>/g;
+function parseXmlTranscript(xml, withSegments = false) {
+  const timed = [];
+  // Format 3 (<p t="1230" d="2400"><s>...</s></p> or <p ...>text</p>)
+  const pRegex = /<p\b([^>]*)>([\s\S]*?)<\/p>/g;
   let pm;
   while ((pm = pRegex.exec(xml)) !== null) {
-    const cleaned = decodeHtmlEntities(pm[1].replace(/<[^>]+>/g, ' '));
-    if (cleaned) segments.push(cleaned);
+    const attrs = pm[1] || '';
+    const inner = pm[2] || '';
+    const cleaned = decodeHtmlEntities(inner.replace(/<[^>]+>/g, ' '));
+    if (!cleaned) continue;
+    const tMs = Number(attrs.match(/\bt="(\d+)"/)?.[1] ?? 0);
+    const dMs = Number(attrs.match(/\bd="(\d+)"/)?.[1] ?? 3000);
+    const start = tMs / 1000;
+    const end = (tMs + dMs) / 1000;
+    const words = [];
+    const sRegex = /<s\b([^>]*)>([\s\S]*?)<\/s>/g;
+    let sm;
+    while ((sm = sRegex.exec(inner)) !== null) {
+      const wt = decodeHtmlEntities(sm[2]);
+      if (!wt) continue;
+      const offMs = Number((sm[1] || '').match(/\bt="(\d+)"/)?.[1] ?? 0);
+      words.push({ text: wt, start: start + offMs / 1000, end });
+    }
+    for (let i = 0; i < words.length; i++) {
+      words[i].end = i + 1 < words.length ? Math.max(words[i].start, words[i + 1].start) : end;
+    }
+    timed.push({ start, end, text: cleaned, words });
   }
-  if (segments.length > 0) return segments.join(' ').trim();
+  if (timed.length > 0) {
+    const text = timed.map((s) => s.text).join(' ').trim();
+    return withSegments ? { text, segments: timed } : text;
+  }
 
-  // Classic format (<text start="...">...</text>)
-  const regex = /<text[^>]*>([\s\S]*?)<\/text>/g;
+  // Classic format (<text start="1.2" dur="3.4">...</text>)
+  const regex = /<text([^>]*)>([\s\S]*?)<\/text>/g;
   let m;
   while ((m = regex.exec(xml)) !== null) {
-    const cleaned = decodeHtmlEntities(m[1].replace(/<[^>]+>/g, ' '));
-    if (cleaned) segments.push(cleaned);
+    const attrs = m[1] || '';
+    const cleaned = decodeHtmlEntities(m[2].replace(/<[^>]+>/g, ' '));
+    if (!cleaned) continue;
+    const start = Number(attrs.match(/\bstart="([\d.]+)"/)?.[1] ?? 0);
+    const dur = Number(attrs.match(/\bdur="([\d.]+)"/)?.[1] ?? 3);
+    timed.push({ start, end: start + dur, text: cleaned, words: [] });
   }
-  return segments.join(' ').trim();
+  const text = timed.map((s) => s.text).join(' ').trim();
+  return withSegments ? { text, segments: timed } : text;
 }
 
-function parseJson3Transcript(jsonStr) {
+function parseJson3Transcript(jsonStr, withSegments = false) {
   try {
     const data = JSON.parse(jsonStr);
-    const lines = [];
+    const timed = [];
     for (const ev of data.events || []) {
       if (!ev.segs) continue;
       const text = ev.segs.map((s) => s.utf8 || '').join('').replace(/\n/g, ' ').trim();
-      if (text) lines.push(text);
+      if (!text) continue;
+      const start = (ev.tStartMs ?? 0) / 1000;
+      const end = ((ev.tStartMs ?? 0) + (ev.dDurationMs ?? 3000)) / 1000;
+      const words = [];
+      for (const s of ev.segs) {
+        const wt = (s.utf8 || '').replace(/\n/g, ' ').trim();
+        if (!wt) continue;
+        const wStart = start + (s.tOffsetMs ?? 0) / 1000;
+        words.push({ text: wt, start: wStart, end });
+      }
+      for (let i = 0; i < words.length; i++) {
+        words[i].end = i + 1 < words.length ? Math.max(words[i].start, words[i + 1].start) : end;
+      }
+      timed.push({ start, end, text, words });
     }
-    return lines.join(' ').trim();
+    const text = timed.map((s) => s.text).join(' ').trim();
+    return withSegments ? { text, segments: timed } : text;
   } catch {
-    return '';
+    return withSegments ? { text: '', segments: [] } : '';
   }
 }
 
@@ -585,8 +628,31 @@ async function fetchYouTubePlayerAndMeta(videoId) {
     ? `https://www.youtube.com/youtubei/v1/player?key=${encodeURIComponent(state.innertubeKey)}&prettyPrint=false`
     : 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false';
 
-  for (const cfg of clients) {
-    try {
+  const applyInnertubePayload = (itData, ua) => {
+    if (!itData) return;
+    state.title = state.title || itData?.videoDetails?.title || '';
+    state.author = state.author || itData?.videoDetails?.author || '';
+    state.shortDescription = state.shortDescription || itData?.videoDetails?.shortDescription || '';
+    const microDate = itData?.microformat?.playerMicroformatRenderer?.publishDate;
+    if (!state.publishDate && microDate) state.publishDate = microDate.slice(0, 10);
+
+    state.captionTracks = mergeCaptionTracks(
+      state.captionTracks,
+      itData?.captions?.playerCaptionsTracklistRenderer?.captionTracks
+    );
+
+    collectAudioCandidates(
+      [
+        ...(itData?.streamingData?.adaptiveFormats || []),
+        ...(itData?.streamingData?.formats || []),
+      ],
+      ua,
+      state.audioCandidates
+    );
+  };
+
+  await Promise.allSettled(
+    clients.map(async (cfg) => {
       const itRes = await fetchWithRetry(
         playerEndpoint,
         {
@@ -600,36 +666,13 @@ async function fetchYouTubePlayerAndMeta(videoId) {
             context: { client: cfg.client, ...(cfg.extraBody || {}) },
           }),
         },
-        { retries: 1, timeoutMs: 10000 }
+        { retries: 0, timeoutMs: 6500 }
       );
       if (itRes.ok) {
-        const itData = await itRes.json();
-        state.title = state.title || itData?.videoDetails?.title || '';
-        state.author = state.author || itData?.videoDetails?.author || '';
-        state.shortDescription = state.shortDescription || itData?.videoDetails?.shortDescription || '';
-        const microDate = itData?.microformat?.playerMicroformatRenderer?.publishDate;
-        if (!state.publishDate && microDate) state.publishDate = microDate.slice(0, 10);
-
-        state.captionTracks = mergeCaptionTracks(
-          state.captionTracks,
-          itData?.captions?.playerCaptionsTracklistRenderer?.captionTracks
-        );
-
-        collectAudioCandidates(
-          [
-            ...(itData?.streamingData?.adaptiveFormats || []),
-            ...(itData?.streamingData?.formats || []),
-          ],
-          cfg.ua,
-          state.audioCandidates
-        );
-
-        if (state.captionTracks.length > 0 && state.audioCandidates.length >= 2) break;
+        applyInnertubePayload(await itRes.json(), cfg.ua);
       }
-    } catch {
-      // ignore innertube client failure and try next client
-    }
-  }
+    })
+  );
 
   // 3. If publishDate is still missing (e.g. cloud IP player gate), fetch dateText via youtubei/v1/next
   if (!state.publishDate) {
@@ -720,12 +763,13 @@ async function fetchYouTubeCaptions(captionTracks) {
         const body = await res.text();
         if (!body || !body.trim()) continue;
         const parsed = body.trim().startsWith('{')
-          ? parseJson3Transcript(body)
-          : parseXmlTranscript(body);
-        if (parsed && parsed.length > 5) {
+          ? parseJson3Transcript(body, true)
+          : parseXmlTranscript(body, true);
+        if (parsed?.text && parsed.text.length > 5) {
           const isTlangEn = /[?&]tlang=en/.test(url);
           return {
-            text: parsed,
+            text: parsed.text,
+            segments: parsed.segments,
             language: isTlangEn ? 'en' : track.languageCode || 'unknown',
             isAutoGenerated: track.kind === 'asr' || isTlangEn,
           };
@@ -803,7 +847,11 @@ async function callWhisperTranscribeAndTranslate(audioBuffer, mime, ext, apiKey)
     const form = new FormData();
     form.append('file', blob, `audio.${ext}`);
     form.append('model', 'whisper-1');
-    if (includeVerbose) form.append('response_format', 'verbose_json');
+    if (includeVerbose) {
+      form.append('response_format', 'verbose_json');
+      form.append('timestamp_granularities[]', 'segment');
+      form.append('timestamp_granularities[]', 'word');
+    }
     return form;
   };
 
@@ -823,7 +871,7 @@ async function callWhisperTranscribeAndTranslate(audioBuffer, mime, ext, apiKey)
       {
         method: 'POST',
         headers: { Authorization: `Bearer ${apiKey}` },
-        body: buildForm(false),
+        body: buildForm(true),
       },
       { retries: 2, timeoutMs: 45000 }
     ).catch(() => null),
@@ -831,13 +879,27 @@ async function callWhisperTranscribeAndTranslate(audioBuffer, mime, ext, apiKey)
 
   let originalText = '';
   let detectedLanguage = 'unknown';
+  let rawSegments = [];
+  let rawWords = [];
   if (transRes && transRes.ok) {
     const transJson = await transRes.json();
     originalText = (transJson.text || '').trim();
     detectedLanguage = transJson.language || 'unknown';
+    rawSegments = (transJson.segments || []).map((s) => ({
+      start: Number(s.start ?? 0),
+      end: Number(s.end ?? (s.start ?? 0) + 3),
+      text: String(s.text || '').trim(),
+      words: [],
+    }));
+    rawWords = (transJson.words || []).map((w) => ({
+      text: String(w.word || w.text || '').trim(),
+      start: Number(w.start ?? 0),
+      end: Number(w.end ?? (w.start ?? 0) + 0.3),
+    })).filter((w) => w.text);
   }
 
   let englishText = originalText;
+  let tlSegments = [];
   if (
     (!originalText ||
       (detectedLanguage.toLowerCase() !== 'english' && detectedLanguage.toLowerCase() !== 'en')) &&
@@ -846,11 +908,19 @@ async function callWhisperTranscribeAndTranslate(audioBuffer, mime, ext, apiKey)
   ) {
     const tlJson = await tlRes.json();
     if (tlJson.text) englishText = tlJson.text.trim();
+    tlSegments = (tlJson.segments || []).map((s) => ({
+      start: Number(s.start ?? 0),
+      end: Number(s.end ?? (s.start ?? 0) + 3),
+      text: String(s.text || '').trim(),
+    }));
   }
 
   if (!originalText && englishText) {
     originalText = englishText;
     detectedLanguage = 'en';
+    if (rawSegments.length === 0 && tlSegments.length > 0) {
+      rawSegments = tlSegments.map((s) => ({ ...s, words: [] }));
+    }
   }
 
   if (!originalText) {
@@ -858,7 +928,12 @@ async function callWhisperTranscribeAndTranslate(audioBuffer, mime, ext, apiKey)
     throw new Error(`Whisper transcription API error (${statusInfo})`);
   }
 
-  return { originalText, englishText, detectedLanguage };
+  for (const w of rawWords) {
+    const seg = rawSegments.find((s) => w.start >= s.start - 0.15 && w.start <= s.end + 0.15);
+    if (seg) seg.words.push(w);
+  }
+
+  return { originalText, englishText, detectedLanguage, segments: rawSegments, tlSegments };
 }
 
 async function translateTextToEnglish(text, sourceLang, apiKey) {
@@ -1665,29 +1740,53 @@ function ensureAnchorDatePoint(points, anchorDate) {
   return merged;
 }
 
-async function fetchYahooPrices(yahooSymbol, anchorDate, anchorPrice) {
-  try {
-    const res = await fetch(
-      `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(
+async function fetchYahooPrices(yahooSymbol, anchorDate) {
+  if (!yahooSymbol) {
+    return {
+      prices: [],
+      source: 'Market Data Unavailable',
+      marketDataAvailable: false,
+      priceError: 'No stock ticker symbol could be resolved for market data lookup.',
+    };
+  }
+
+  const hosts = ['query1.finance.yahoo.com', 'query2.finance.yahoo.com'];
+  let lastError = 'Yahoo Finance returned no historical price data.';
+
+  for (const host of hosts) {
+    try {
+      const url = `https://${host}/v8/finance/chart/${encodeURIComponent(
         yahooSymbol
-      )}?range=2y&interval=1d`,
-      {
-        headers: {
-          'User-Agent': 'Mozilla/5.0',
+      )}?range=2y&interval=1d`;
+      const res = await fetchWithRetry(
+        url,
+        {
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+            Accept: 'application/json',
+          },
         },
+        { retries: 2, baseDelayMs: 350, timeoutMs: 10000 }
+      );
+      if (!res.ok) {
+        lastError = `Yahoo Finance HTTP ${res.status} for ${yahooSymbol}.`;
+        continue;
       }
-    );
-    if (res.ok) {
       const json = await res.json();
+      const apiErr = json?.chart?.error?.description;
+      if (apiErr) {
+        lastError = `Yahoo Finance error for ${yahooSymbol}: ${apiErr}`;
+        continue;
+      }
       const result = json?.chart?.result?.[0];
       const timestamps = result?.timestamp || [];
       const quote = result?.indicators?.quote?.[0];
-      if (timestamps.length > 20 && quote?.close) {
+      if (timestamps.length > 0 && quote?.close) {
         const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
         const points = [];
         for (let i = 0; i < timestamps.length; i++) {
           const close = quote.close[i];
-          if (close == null) continue;
+          if (close == null || !Number.isFinite(close)) continue;
           const dt = new Date(timestamps[i] * 1000);
           const iso = dt.toISOString().slice(0, 10);
           const [, m, d] = iso.split('-').map(Number);
@@ -1698,47 +1797,34 @@ async function fetchYahooPrices(yahooSymbol, anchorDate, anchorPrice) {
             high: Number((quote.high?.[i] ?? close).toFixed(2)),
             low: Number((quote.low?.[i] ?? close).toFixed(2)),
             close: Number(close.toFixed(2)),
-            volume: Math.round(quote.volume?.[i] ?? 1000000),
+            volume: Math.round(quote.volume?.[i] ?? 0),
           });
         }
-        if (points.length > 15) {
+        if (points.length >= 2) {
           const withAnchor = ensureAnchorDatePoint(points, anchorDate);
-          return { prices: enrichIndicators(withAnchor), source: 'Yahoo Finance Live Historical' };
+          return {
+            prices: enrichIndicators(withAnchor),
+            source: 'Yahoo Finance Live Historical',
+            marketDataAvailable: true,
+            priceError: null,
+          };
         }
+        lastError = `Insufficient historical data points (${points.length}) returned for ${yahooSymbol}.`;
+      } else {
+        lastError = `No historical price series found on Yahoo Finance for ${yahooSymbol}.`;
       }
+    } catch (err) {
+      lastError =
+        err instanceof Error ? `Yahoo Finance request failed (${err.message}).` : 'Yahoo Finance request failed.';
     }
-  } catch {
-    // fallback below
   }
 
-  // Deterministic simulated fallback series so EVERY video always has a graph
-  const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-  const todayIso = new Date().toISOString().slice(0, 10);
-  const anchorDt = anchorDate ? new Date(`${anchorDate}T00:00:00Z`) : new Date(`${todayIso}T00:00:00Z`);
-  const defaultEnd = new Date(`${todayIso}T00:00:00Z`);
-  const anchorPlus30 = new Date(anchorDt.getTime() + 30 * 86400000);
-  const end = anchorPlus30 > defaultEnd ? anchorPlus30 : defaultEnd;
-  const start = new Date(Math.min(anchorDt.getTime() - 180 * 86400000, end.getTime() - 365 * 86400000));
-  const base = anchorPrice || 250;
-  const points = [];
-  for (let d = new Date(start); d <= end; d.setUTCDate(d.getUTCDate() + 1)) {
-    const iso = d.toISOString().slice(0, 10);
-    const idx = Math.round((d.getTime() - start.getTime()) / 86400000);
-    const wave = Math.sin(idx * 0.14) * 0.04 + Math.cos(idx * 0.41) * 0.015;
-    const trend = (idx / 365) * 0.08;
-    const close = iso === anchorDate ? base : Number((base * (0.94 + trend + wave)).toFixed(2));
-    const [, m, day] = iso.split('-').map(Number);
-    points.push({
-      date: iso,
-      displayDate: `${String(day).padStart(2, '0')} ${MONTHS[m - 1]}`,
-      open: Number((close * 0.996).toFixed(2)),
-      high: Number((close * 1.007).toFixed(2)),
-      low: Number((close * 0.993).toFixed(2)),
-      close,
-      volume: 4200000 + (idx % 7) * 350000,
-    });
-  }
-  return { prices: enrichIndicators(points), source: 'Simulated Fallback Series' };
+  return {
+    prices: [],
+    source: 'Market Data Unavailable',
+    marketDataAvailable: false,
+    priceError: lastError,
+  };
 }
 
 function runSanityChecks({ publishDate, action, entryPrice, targetPrice, stopLoss }) {
@@ -1809,6 +1895,468 @@ function runSanityChecks({ publishDate, action, entryPrice, targetPrice, stopLos
   return { checks, requiresManualVerification };
 }
 
+const MAX_MP4_UPLOAD_BYTES = 100 * 1024 * 1024;
+const WHISPER_MAX_CHUNK_BYTES = 20 * 1024 * 1024;
+
+function readRawBuffer(req, maxBytes = MAX_MP4_UPLOAD_BYTES) {
+  if (req.body !== undefined) {
+    if (Buffer.isBuffer(req.body)) return Promise.resolve(req.body);
+    if (typeof req.body === 'string') return Promise.resolve(Buffer.from(req.body, 'utf8'));
+    return Promise.resolve(Buffer.from(JSON.stringify(req.body)));
+  }
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let aborted = false;
+    req.on('data', (chunk) => {
+      if (aborted) return;
+      size += chunk.length;
+      if (size > maxBytes) {
+        aborted = true;
+        const err = new Error(`File too large (max ${Math.round(maxBytes / (1024 * 1024))} MB)`);
+        err.statusCode = 413;
+        reject(err);
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (!aborted) resolve(Buffer.concat(chunks));
+    });
+    req.on('error', reject);
+  });
+}
+
+function parseMultipartMp4(rawBuf, contentType) {
+  const boundaryMatch = String(contentType || '').match(/boundary=(?:"([^"]+)"|([^;\s]+))/i);
+  if (!boundaryMatch) return null;
+  const boundary = boundaryMatch[1] || boundaryMatch[2];
+  const delim = Buffer.from(`--${boundary}`);
+  const headerEndMarker = Buffer.from('\r\n\r\n');
+
+  let fileBuffer = null;
+  let fileName = 'upload.mp4';
+  let mimeType = 'video/mp4';
+  const fields = {};
+
+  let pos = rawBuf.indexOf(delim);
+  while (pos !== -1) {
+    const partStart = pos + delim.length;
+    if (rawBuf.slice(partStart, partStart + 2).toString('utf8') === '--') break;
+    const headerStart =
+      rawBuf.slice(partStart, partStart + 2).toString('utf8') === '\r\n' ? partStart + 2 : partStart;
+    const headerEnd = rawBuf.indexOf(headerEndMarker, headerStart);
+    if (headerEnd === -1) break;
+
+    const headerStr = rawBuf.slice(headerStart, headerEnd).toString('utf8');
+    const dataStart = headerEnd + 4;
+    const nextBoundary = rawBuf.indexOf(delim, dataStart);
+    if (nextBoundary === -1) break;
+
+    let dataEnd = nextBoundary;
+    if (dataEnd >= 2 && rawBuf[dataEnd - 2] === 13 && rawBuf[dataEnd - 1] === 10) {
+      dataEnd -= 2;
+    }
+
+    const nameMatch = headerStr.match(/name="([^"]+)"/i);
+    const filenameMatch = headerStr.match(/filename="([^"]*)"/i);
+    const ctypeMatch = headerStr.match(/Content-Type:\s*([^\r\n]+)/i);
+    const fieldName = nameMatch?.[1] || '';
+    const partData = rawBuf.slice(dataStart, dataEnd);
+
+    if (filenameMatch) {
+      fileBuffer = partData;
+      if (filenameMatch[1]) fileName = path.basename(filenameMatch[1]);
+      if (ctypeMatch?.[1]) mimeType = ctypeMatch[1].trim();
+    } else if (fieldName) {
+      fields[fieldName] = partData.toString('utf8');
+    }
+
+    pos = nextBoundary;
+  }
+
+  return { fileBuffer, fileName, mimeType, fields };
+}
+
+function readMp4Boxes(buf, start, end) {
+  const boxes = [];
+  let offset = start;
+  while (offset + 8 <= end) {
+    let size = buf.readUInt32BE(offset);
+    const type = buf.toString('ascii', offset + 4, offset + 8);
+    let headerSize = 8;
+    if (size === 1 && offset + 16 <= end) {
+      size = Number(buf.readBigUInt64BE(offset + 8));
+      headerSize = 16;
+    } else if (size === 0) {
+      size = end - offset;
+    }
+    if (size < headerSize || offset + size > end) break;
+    boxes.push({ type, start: offset, headerSize, size, dataStart: offset + headerSize, end: offset + size });
+    offset += size;
+  }
+  return boxes;
+}
+
+function findMp4Box(buf, start, end, targetType) {
+  for (const box of readMp4Boxes(buf, start, end)) {
+    if (box.type === targetType) return box;
+  }
+  return null;
+}
+
+function parseMp4AudioSpecificConfig(esdsBuf) {
+  // Scan for DecoderSpecificInfo tag (0x05) inside esds payload
+  for (let i = 4; i + 4 < esdsBuf.length; i++) {
+    if (esdsBuf[i] === 0x05) {
+      let j = i + 1;
+      while (j < esdsBuf.length && (esdsBuf[j] & 0x80) !== 0) j++;
+      j++;
+      if (j + 1 < esdsBuf.length) {
+        const b0 = esdsBuf[j];
+        const b1 = esdsBuf[j + 1];
+        const audioObjectType = (b0 >> 3) & 0x1f;
+        const sampleFreqIndex = ((b0 & 0x07) << 1) | ((b1 >> 7) & 0x01);
+        const channelConfig = (b1 >> 3) & 0x0f;
+        if (sampleFreqIndex <= 12 && channelConfig > 0) {
+          return { audioObjectType, sampleFreqIndex, channelConfig };
+        }
+      }
+    }
+  }
+  return { audioObjectType: 2, sampleFreqIndex: 4, channelConfig: 2 };
+}
+
+function buildAdtsHeader(frameLen, asc) {
+  const profile = Math.max(0, (asc.audioObjectType || 2) - 1) & 0x03;
+  const freqIdx = asc.sampleFreqIndex & 0x0f;
+  const chanCfg = asc.channelConfig & 0x07;
+  const fullLen = frameLen + 7;
+  const h = Buffer.alloc(7);
+  h[0] = 0xff;
+  h[1] = 0xf1;
+  h[2] = (profile << 6) | (freqIdx << 2) | (chanCfg >> 2);
+  h[3] = ((chanCfg & 0x03) << 6) | ((fullLen >> 11) & 0x03);
+  h[4] = (fullLen >> 3) & 0xff;
+  h[5] = ((fullLen & 0x07) << 5) | 0x1f;
+  h[6] = 0xfc;
+  return h;
+}
+
+function extractAacFromMp4Boxes(buf) {
+  const moov = findMp4Box(buf, 0, buf.length, 'moov');
+  if (!moov) return null;
+
+  for (const box of readMp4Boxes(buf, moov.dataStart, moov.end)) {
+    if (box.type !== 'trak') continue;
+    const mdia = findMp4Box(buf, box.dataStart, box.end, 'mdia');
+    if (!mdia) continue;
+    const hdlr = findMp4Box(buf, mdia.dataStart, mdia.end, 'hdlr');
+    if (!hdlr || hdlr.dataStart + 12 > hdlr.end) continue;
+    const handlerType = buf.toString('ascii', hdlr.dataStart + 8, hdlr.dataStart + 12);
+    if (handlerType !== 'soun') continue;
+
+    const minf = findMp4Box(buf, mdia.dataStart, mdia.end, 'minf');
+    const stbl = minf ? findMp4Box(buf, minf.dataStart, minf.end, 'stbl') : null;
+    if (!stbl) continue;
+
+    const stsd = findMp4Box(buf, stbl.dataStart, stbl.end, 'stsd');
+    const stsz = findMp4Box(buf, stbl.dataStart, stbl.end, 'stsz');
+    const stsc = findMp4Box(buf, stbl.dataStart, stbl.end, 'stsc');
+    const stco = findMp4Box(buf, stbl.dataStart, stbl.end, 'stco');
+    const co64 = findMp4Box(buf, stbl.dataStart, stbl.end, 'co64');
+    if (!stsd || !stsz || !stsc || (!stco && !co64)) continue;
+
+    // Verify codec is mp4a (AAC) and parse AudioSpecificConfig from esds
+    const stsdStr = buf.toString('ascii', stsd.dataStart, Math.min(stsd.end, stsd.dataStart + 64));
+    if (!stsdStr.includes('mp4a')) continue;
+    const esdsIdx = buf.indexOf(Buffer.from('esds'), stsd.dataStart);
+    const asc =
+      esdsIdx !== -1 && esdsIdx + 8 < stsd.end
+        ? parseMp4AudioSpecificConfig(buf.slice(esdsIdx + 4, stsd.end))
+        : { audioObjectType: 2, sampleFreqIndex: 4, channelConfig: 2 };
+
+    // Read chunk offsets
+    const chunkOffsets = [];
+    if (stco && stco.dataStart + 8 <= stco.end) {
+      const count = stco.dataStart + 8 <= stco.end ? buf.readUInt32BE(stco.dataStart + 4) : 0;
+      for (let i = 0; i < count && stco.dataStart + 8 + (i + 1) * 4 <= stco.end; i++) {
+        chunkOffsets.push(buf.readUInt32BE(stco.dataStart + 8 + i * 4));
+      }
+    } else if (co64 && co64.dataStart + 8 <= co64.end) {
+      const count = buf.readUInt32BE(co64.dataStart + 4);
+      for (let i = 0; i < count && co64.dataStart + 8 + (i + 1) * 8 <= co64.end; i++) {
+        chunkOffsets.push(Number(buf.readBigUInt64BE(co64.dataStart + 8 + i * 8)));
+      }
+    }
+    if (chunkOffsets.length === 0) continue;
+
+    // Read sample-to-chunk runs
+    const stscCount = buf.readUInt32BE(stsc.dataStart + 4);
+    const runs = [];
+    for (let i = 0; i < stscCount && stsc.dataStart + 8 + (i + 1) * 12 <= stsc.end; i++) {
+      const base = stsc.dataStart + 8 + i * 12;
+      runs.push({
+        firstChunk: buf.readUInt32BE(base),
+        samplesPerChunk: buf.readUInt32BE(base + 4),
+      });
+    }
+    if (runs.length === 0) continue;
+
+    // Read sample sizes
+    const defaultSize = buf.readUInt32BE(stsz.dataStart + 4);
+    const sampleCount = buf.readUInt32BE(stsz.dataStart + 8);
+    const sampleSizes = [];
+    if (defaultSize > 0) {
+      for (let i = 0; i < sampleCount; i++) sampleSizes.push(defaultSize);
+    } else {
+      for (let i = 0; i < sampleCount && stsz.dataStart + 12 + (i + 1) * 4 <= stsz.end; i++) {
+        sampleSizes.push(buf.readUInt32BE(stsz.dataStart + 12 + i * 4));
+      }
+    }
+    if (sampleSizes.length === 0) continue;
+
+    // Assemble ADTS frames
+    const frames = [];
+    let sampleIdx = 0;
+    let runIdx = 0;
+    for (let chunkIdx = 0; chunkIdx < chunkOffsets.length && sampleIdx < sampleSizes.length; chunkIdx++) {
+      const chunkNum = chunkIdx + 1;
+      while (runIdx + 1 < runs.length && runs[runIdx + 1].firstChunk <= chunkNum) {
+        runIdx++;
+      }
+      const nSamples = runs[runIdx].samplesPerChunk;
+      let offset = chunkOffsets[chunkIdx];
+      for (let s = 0; s < nSamples && sampleIdx < sampleSizes.length; s++) {
+        const sSize = sampleSizes[sampleIdx++];
+        if (sSize > 0 && offset + sSize <= buf.length) {
+          frames.push(buildAdtsHeader(sSize, asc));
+          frames.push(buf.slice(offset, offset + sSize));
+        }
+        offset += sSize;
+      }
+    }
+
+    if (frames.length > 0) {
+      return { buffer: Buffer.concat(frames), mime: 'audio/aac', ext: 'aac', frames };
+    }
+  }
+
+  return null;
+}
+
+function tryFfmpegExtractAudio(mp4Buffer) {
+  return new Promise((resolve) => {
+    const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const tmpIn = path.join(os.tmpdir(), `stocklens-${stamp}.mp4`);
+    const tmpOut = path.join(os.tmpdir(), `stocklens-${stamp}.mp3`);
+    try {
+      fs.writeFileSync(tmpIn, mp4Buffer);
+    } catch {
+      resolve(null);
+      return;
+    }
+
+    const cleanup = () => {
+      try { fs.unlinkSync(tmpIn); } catch { /* ignore */ }
+      try { fs.unlinkSync(tmpOut); } catch { /* ignore */ }
+    };
+
+    const proc = spawn('ffmpeg', [
+      '-y', '-i', tmpIn, '-vn', '-ac', '1', '-ar', '16000', '-b:a', '48k', '-f', 'mp3', tmpOut,
+    ]);
+    proc.on('error', () => {
+      cleanup();
+      resolve(null);
+    });
+    proc.on('close', (code) => {
+      try {
+        if (code === 0 && fs.existsSync(tmpOut)) {
+          const outBuf = fs.readFileSync(tmpOut);
+          if (outBuf.length > 256) {
+            cleanup();
+            resolve({ buffer: outBuf, mime: 'audio/mpeg', ext: 'mp3' });
+            return;
+          }
+        }
+      } catch {
+        // fallback below
+      }
+      cleanup();
+      resolve(null);
+    });
+  });
+}
+
+async function extractAudioFromMp4Buffer(mp4Buffer) {
+  // 1. Prefer ffmpeg audio transcode (mono 16kHz 48kbps MP3) when installed
+  const ffAudio = await tryFfmpegExtractAudio(mp4Buffer);
+  if (ffAudio) {
+    return { ...ffAudio, chunks: splitBufferChunks(ffAudio.buffer, WHISPER_MAX_CHUNK_BYTES) };
+  }
+
+  // 2. Pure-JS ISO-BMFF AAC audio track extraction (drops video track cleanly)
+  const aacAudio = extractAacFromMp4Boxes(mp4Buffer);
+  if (aacAudio) {
+    const chunks = [];
+    let currentParts = [];
+    let currentSize = 0;
+    for (let i = 0; i < aacAudio.frames.length; i += 2) {
+      const hdr = aacAudio.frames[i];
+      const payload = aacAudio.frames[i + 1];
+      const unitLen = hdr.length + payload.length;
+      if (currentSize > 0 && currentSize + unitLen > WHISPER_MAX_CHUNK_BYTES) {
+        chunks.push(Buffer.concat(currentParts));
+        currentParts = [];
+        currentSize = 0;
+      }
+      currentParts.push(hdr, payload);
+      currentSize += unitLen;
+    }
+    if (currentParts.length > 0) chunks.push(Buffer.concat(currentParts));
+    return { buffer: aacAudio.buffer, mime: 'audio/aac', ext: 'aac', chunks };
+  }
+
+  // 3. Direct MP4 container pass-through for Whisper (supported by Whisper up to 24MB)
+  if (mp4Buffer.length <= 24 * 1024 * 1024) {
+    return { buffer: mp4Buffer, mime: 'video/mp4', ext: 'mp4', chunks: [mp4Buffer] };
+  }
+
+  const err = new Error(
+    'Large MP4 file (>24 MB) requires ffmpeg or an AAC audio track for audio extraction.'
+  );
+  err.statusCode = 413;
+  throw err;
+}
+
+function splitBufferChunks(buf, chunkSize) {
+  if (buf.length <= chunkSize) return [buf];
+  const out = [];
+  for (let i = 0; i < buf.length; i += chunkSize) {
+    out.push(buf.slice(i, i + chunkSize));
+  }
+  return out;
+}
+
+async function transcribeAudioChunksWithWhisper(chunks, mime, ext, apiKey) {
+  const origParts = [];
+  const engParts = [];
+  const allSegments = [];
+  const allTlSegments = [];
+  let detectedLanguage = 'unknown';
+  let timeOffset = 0;
+
+  for (const chunk of chunks) {
+    const w = await callWhisperTranscribeAndTranslate(chunk, mime, ext, apiKey);
+    if (w.originalText) origParts.push(w.originalText);
+    if (w.englishText) engParts.push(w.englishText);
+    if (detectedLanguage === 'unknown' && w.detectedLanguage) {
+      detectedLanguage = w.detectedLanguage;
+    }
+    let chunkMaxEnd = 0;
+    for (const seg of w.segments || []) {
+      chunkMaxEnd = Math.max(chunkMaxEnd, seg.end || 0);
+      allSegments.push({
+        start: Number((seg.start + timeOffset).toFixed(2)),
+        end: Number((seg.end + timeOffset).toFixed(2)),
+        text: seg.text,
+        words: (seg.words || []).map((wd) => ({
+          text: wd.text,
+          start: Number((wd.start + timeOffset).toFixed(2)),
+          end: Number((wd.end + timeOffset).toFixed(2)),
+        })),
+      });
+    }
+    for (const seg of w.tlSegments || []) {
+      chunkMaxEnd = Math.max(chunkMaxEnd, seg.end || 0);
+      allTlSegments.push({
+        start: Number((seg.start + timeOffset).toFixed(2)),
+        end: Number((seg.end + timeOffset).toFixed(2)),
+        text: seg.text,
+      });
+    }
+    timeOffset += chunkMaxEnd;
+  }
+
+  return {
+    originalText: origParts.join(' ').trim(),
+    englishText: engParts.join(' ').trim(),
+    detectedLanguage,
+    segments: allSegments,
+    tlSegments: allTlSegments,
+  };
+}
+
+function buildSyncedTranscriptSegments(rawSegments = [], tlSegments = [], originalText = '', englishText = '') {
+  const splitSentences = (txt) =>
+    String(txt || '')
+      .split(/(?<=[.!?।])\s+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+  if (rawSegments.length > 0) {
+    const engSentences = splitSentences(englishText);
+    const totalOrigLen = rawSegments.reduce((sum, s) => sum + Math.max(1, s.text.length), 0) || 1;
+    const engWords = String(englishText || '').trim().split(/\s+/).filter(Boolean);
+    let engWordCursor = 0;
+
+    return rawSegments.map((seg, idx) => {
+      let syncedEnglish = '';
+      if (tlSegments.length === rawSegments.length && tlSegments[idx]?.text) {
+        syncedEnglish = tlSegments[idx].text;
+      } else if (tlSegments.length > 0) {
+        syncedEnglish = tlSegments
+          .filter((t) => t.start < seg.end && t.end > seg.start)
+          .map((t) => t.text)
+          .join(' ')
+          .trim();
+      }
+      if (!syncedEnglish) {
+        if (engSentences.length === rawSegments.length) {
+          syncedEnglish = engSentences[idx];
+        } else if (engWords.length > 0) {
+          const share = Math.max(1, Math.round((seg.text.length / totalOrigLen) * engWords.length));
+          const endIdx = idx === rawSegments.length - 1 ? engWords.length : Math.min(engWords.length, engWordCursor + share);
+          syncedEnglish = engWords.slice(engWordCursor, endIdx).join(' ');
+          engWordCursor = endIdx;
+        } else {
+          syncedEnglish = seg.text;
+        }
+      }
+      return {
+        id: idx,
+        start: Number(seg.start.toFixed(2)),
+        end: Number(Math.max(seg.start + 0.2, seg.end).toFixed(2)),
+        originalText: seg.text,
+        englishText: syncedEnglish || seg.text,
+        words: (seg.words || []).map((w) => ({
+          text: w.text,
+          start: Number(w.start.toFixed(2)),
+          end: Number(Math.max(w.start + 0.08, w.end).toFixed(2)),
+        })),
+      };
+    });
+  }
+
+  const origSentences = splitSentences(originalText);
+  const engSentences = splitSentences(englishText);
+  const count = Math.max(origSentences.length, engSentences.length);
+  if (count === 0) return [];
+  const totalWords = Math.max(1, String(originalText || englishText).split(/\s+/).length);
+  const estDuration = Math.max(8, totalWords / 2.4);
+  const step = estDuration / count;
+
+  return Array.from({ length: count }, (_, idx) => ({
+    id: idx,
+    start: Number((idx * step).toFixed(2)),
+    end: Number(((idx + 1) * step).toFixed(2)),
+    originalText: origSentences[idx] || origSentences[origSentences.length - 1] || '',
+    englishText: engSentences[idx] || engSentences[engSentences.length - 1] || '',
+    words: [],
+  }));
+}
+
 function readJsonBody(req) {
   if (req.body !== undefined) {
     if (typeof req.body === 'string') {
@@ -1842,6 +2390,165 @@ function readJsonBody(req) {
     });
     req.on('error', reject);
   });
+}
+
+async function runAnalysisPipeline({
+  videoId,
+  youtubeUrl,
+  videoTitle,
+  analystName,
+  channelName,
+  publishDate,
+  shortDescription,
+  requestedStockName,
+  originalTranscript,
+  englishTranslation,
+  detectedLanguage,
+  transcriptionMethod,
+  transcriptSource,
+  whisperUsed,
+  transcriptionError,
+  whisperApiKey,
+  rawSegments = [],
+  rawTlSegments = [],
+  resolvedFromChannel = false,
+  channelRecentVideos = [],
+  t0 = Date.now(),
+}) {
+  let detectedStock = requestedStockName
+    ? (await resolveStockByName(requestedStockName)) ||
+      (await detectStockFromText(videoTitle, shortDescription, englishTranslation, analystName, originalTranscript))
+    : await detectStockFromText(videoTitle, shortDescription, englishTranslation, analystName, originalTranscript);
+
+  const priceHintMatch = englishTranslation.match(/(?:high(?:\s+which\s+is)?|trading\s+at|around|near|price\s+is|₹|rs\.?)\s*([\d,]+(?:\.\d+)?)/i);
+  const priceHint = priceHintMatch ? Number(priceHintMatch[1].replace(/,/g, '')) : null;
+
+  // Guard: if index matched from metadata but spoken transcript discusses an equity (< 10,000) without naming NIFTY/SENSEX
+  const indexMentionedInSpeech = /(nifty|bank\s*nifty|sensex)/i.test(englishTranslation);
+  if (
+    !requestedStockName &&
+    ['NIFTY', 'BANKNIFTY', 'SENSEX'].includes(detectedStock.stockId) &&
+    !indexMentionedInSpeech &&
+    priceHint !== null &&
+    priceHint > 20 &&
+    priceHint < 10000
+  ) {
+    const cleanTitle = stripHashtagsAndUrls(videoTitle)
+      .replace(/view by|manas jaiswal|sebi|registration|number|call|\d{6,}/gi, '')
+      .trim();
+    const label = cleanTitle.length >= 3 ? cleanTitle.slice(0, 28) : `Equity (~₹${priceHint})`;
+    const sym = `CLIP_${String(videoId).slice(0, 6).toUpperCase()}`;
+    detectedStock = {
+      stockId: sym,
+      name: label,
+      symbol: sym,
+      yahoo: `${sym}.NS`,
+      unitPrefix: '₹',
+      keywords: [],
+    };
+  }
+
+  const chartAnchorDate = publishDate || new Date().toISOString().slice(0, 10);
+  let priceBundle = await fetchYahooPrices(detectedStock.yahoo, chartAnchorDate);
+  let anchorPoint =
+    priceBundle.prices.find((p) => p.date === chartAnchorDate) ||
+    priceBundle.prices[priceBundle.prices.length - 1];
+
+  const signal = await aiExtractSignal(
+    videoTitle,
+    englishTranslation,
+    detectedStock,
+    anchorPoint?.close ?? priceHint ?? 100,
+    whisperApiKey
+  );
+
+  const unsafeStockOverride =
+    !signal.stockNameOverride ||
+    /(?:www\.|https?:|\.(?:com|in|org|net))/i.test(signal.stockNameOverride) ||
+    (analystName && signal.stockNameOverride.trim().toLowerCase() === analystName.trim().toLowerCase());
+
+  if (!requestedStockName && detectedStock.name === 'Analyzed Stock' && !unsafeStockOverride) {
+    const aiResolved = await resolveStockByName(signal.symbolOverride || signal.stockNameOverride);
+    if (aiResolved && aiResolved.yahoo) {
+      detectedStock = aiResolved;
+      priceBundle = await fetchYahooPrices(detectedStock.yahoo, chartAnchorDate);
+      anchorPoint =
+        priceBundle.prices.find((p) => p.date === chartAnchorDate) ||
+        priceBundle.prices[priceBundle.prices.length - 1];
+    }
+  }
+
+  const finalStockName = requestedStockName
+    ? detectedStock.name
+    : unsafeStockOverride
+    ? detectedStock.name
+    : signal.stockNameOverride;
+  const finalSymbol = requestedStockName
+    ? detectedStock.symbol
+    : unsafeStockOverride
+    ? detectedStock.symbol
+    : signal.symbolOverride || detectedStock.symbol;
+
+  const sanity = runSanityChecks({
+    publishDate,
+    action: signal.action,
+    entryPrice: signal.entryPrice,
+    targetPrice: signal.targetPrice,
+    stopLoss: signal.stopLoss,
+  });
+
+  return {
+    videoId,
+    youtubeUrl,
+    resolvedFromChannel,
+    channelRecentVideos,
+    videoTitle,
+    analystName,
+    channelName,
+    publishDate,
+    chartAnchorDate,
+    isDateVerified: Boolean(publishDate),
+    stockId: detectedStock.stockId,
+    stockName: finalStockName,
+    symbol: finalSymbol,
+    unitPrefix: detectedStock.unitPrefix,
+    primaryStock: detectedStock.primaryStock || {
+      stockId: detectedStock.stockId,
+      name: finalStockName,
+      symbol: finalSymbol,
+      yahoo: detectedStock.yahoo,
+      transcriptMentions: 0,
+      titleMentions: 0,
+      hashtagMentions: 0,
+      descMentions: 0,
+      totalMentions: 0,
+      score: 0,
+      confidence: detectedStock.confidence ?? 0.5,
+    },
+    stockConfidence: detectedStock.confidence ?? 0.5,
+    detectedStocks: detectedStock.detectedStocks || [],
+    priceSeries: priceBundle.prices,
+    priceSource: priceBundle.source,
+    marketDataAvailable: priceBundle.marketDataAvailable,
+    priceError: priceBundle.priceError,
+    originalTranscript,
+    englishTranslation,
+    transcriptSegments: buildSyncedTranscriptSegments(
+      rawSegments,
+      rawTlSegments,
+      originalTranscript,
+      englishTranslation
+    ),
+    detectedLanguage,
+    transcriptionMethod,
+    transcriptSource: transcriptSource || transcriptionMethod,
+    whisperUsed,
+    transcriptionError,
+    elapsedMs: Date.now() - t0,
+    signal,
+    sanityChecks: sanity.checks,
+    requiresManualVerification: sanity.requiresManualVerification,
+  };
 }
 
 export async function handleRequest(req, res) {
@@ -1893,9 +2600,9 @@ export async function handleRequest(req, res) {
           return;
         }
         const todayIso = new Date().toISOString().slice(0, 10);
-        const priceBundle = await fetchYahooPrices(resolved.yahoo, todayIso, null);
+        const priceBundle = await fetchYahooPrices(resolved.yahoo, todayIso);
         const latestPoint = priceBundle.prices[priceBundle.prices.length - 1];
-        const entryPrice = latestPoint?.close ?? 100;
+        const entryPrice = latestPoint?.close ?? 0;
 
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(
@@ -1945,10 +2652,13 @@ export async function handleRequest(req, res) {
             ],
             priceSeries: priceBundle.prices,
             priceSource: priceBundle.source,
+            marketDataAvailable: priceBundle.marketDataAvailable,
+            priceError: priceBundle.priceError,
             originalTranscript: '',
             englishTranslation: '',
             detectedLanguage: 'en',
             transcriptionMethod: 'Direct Stock Lookup',
+            transcriptSource: 'Direct Stock Lookup',
             whisperUsed: false,
             transcriptionError: '',
             elapsedMs: Date.now() - t0,
@@ -2035,6 +2745,8 @@ export async function handleRequest(req, res) {
       let transcriptionMethod = 'none';
       let whisperUsed = false;
       let transcriptionError = '';
+      let rawSegments = [];
+      let rawTlSegments = [];
 
       // Path A: Direct uploaded audio/video file -> Whisper AI
       if (uploadedAudioBase64) {
@@ -2053,6 +2765,8 @@ export async function handleRequest(req, res) {
         originalTranscript = w.originalText;
         englishTranslation = w.englishText;
         detectedLanguage = w.detectedLanguage;
+        rawSegments = w.segments || [];
+        rawTlSegments = w.tlSegments || [];
         transcriptionMethod = 'OpenAI Whisper AI (Uploaded Video/Audio)';
         whisperUsed = true;
       } else if (isDirectMediaUrl) {
@@ -2075,6 +2789,8 @@ export async function handleRequest(req, res) {
         originalTranscript = w.originalText;
         englishTranslation = w.englishText;
         detectedLanguage = w.detectedLanguage;
+        rawSegments = w.segments || [];
+        rawTlSegments = w.tlSegments || [];
         transcriptionMethod = 'OpenAI Whisper AI (Direct Video URL)';
         whisperUsed = true;
       } else {
@@ -2097,6 +2813,8 @@ export async function handleRequest(req, res) {
           originalTranscript = w.originalText;
           englishTranslation = w.englishText;
           detectedLanguage = w.detectedLanguage;
+          rawSegments = w.segments || [];
+          rawTlSegments = w.tlSegments || [];
           transcriptionMethod = methodLabel;
           whisperUsed = true;
         };
@@ -2116,6 +2834,7 @@ export async function handleRequest(req, res) {
           if (cap) {
             originalTranscript = cap.text;
             detectedLanguage = cap.language;
+            rawSegments = cap.segments || [];
             englishTranslation = await translateTextToEnglish(
               cap.text,
               cap.language,
@@ -2181,139 +2900,148 @@ export async function handleRequest(req, res) {
         }
       }
 
-      let detectedStock = requestedStockName
-        ? (await resolveStockByName(requestedStockName)) ||
-          (await detectStockFromText(meta.title, meta.shortDescription, englishTranslation, meta.author, originalTranscript))
-        : await detectStockFromText(meta.title, meta.shortDescription, englishTranslation, meta.author, originalTranscript);
-
-      // Extract transcript price clue before fetching fallback series so simulated series matches scale
-      const priceHintMatch = englishTranslation.match(/(?:high(?:\s+which\s+is)?|trading\s+at|around|near|price\s+is|₹|rs\.?)\s*([\d,]+(?:\.\d+)?)/i);
-      const priceHint = priceHintMatch ? Number(priceHintMatch[1].replace(/,/g, '')) : null;
-
-      // Guard: if index matched from metadata but spoken transcript discusses an equity (< 10,000) without naming NIFTY/SENSEX
-      const indexMentionedInSpeech = /(nifty|bank\s*nifty|sensex)/i.test(englishTranslation);
-      if (
-        !requestedStockName &&
-        ['NIFTY', 'BANKNIFTY', 'SENSEX'].includes(detectedStock.stockId) &&
-        !indexMentionedInSpeech &&
-        priceHint !== null &&
-        priceHint > 20 &&
-        priceHint < 10000
-      ) {
-        const cleanTitle = stripHashtagsAndUrls(meta.title)
-          .replace(/view by|manas jaiswal|sebi|registration|number|call|\d{6,}/gi, '')
-          .trim();
-        const label = cleanTitle.length >= 3 ? cleanTitle.slice(0, 28) : `Equity (~₹${priceHint})`;
-        const sym = `CLIP_${meta.videoId.slice(0, 6).toUpperCase()}`;
-        detectedStock = {
-          stockId: sym,
-          name: label,
-          symbol: sym,
-          yahoo: `${sym}.NS`,
-          unitPrefix: '₹',
-          keywords: [],
-        };
-      }
-
-      const chartAnchorDate = meta.publishDate || new Date().toISOString().slice(0, 10);
-      let priceBundle = await fetchYahooPrices(detectedStock.yahoo, chartAnchorDate, priceHint);
-      let anchorPoint =
-        priceBundle.prices.find((p) => p.date === chartAnchorDate) ||
-        priceBundle.prices[priceBundle.prices.length - 1];
-
-      const signal = await aiExtractSignal(
-        meta.title,
-        englishTranslation,
-        detectedStock,
-        anchorPoint?.close ?? 100,
-        whisperApiKey
-      );
-
-      const unsafeStockOverride =
-        !signal.stockNameOverride ||
-        /(?:www\.|https?:|\.(?:com|in|org|net))/i.test(signal.stockNameOverride) ||
-        (meta.author && signal.stockNameOverride.trim().toLowerCase() === meta.author.trim().toLowerCase());
-
-      if (!requestedStockName && detectedStock.name === 'Analyzed Stock' && !unsafeStockOverride) {
-        const aiResolved = await resolveStockByName(signal.symbolOverride || signal.stockNameOverride);
-        if (aiResolved && aiResolved.yahoo) {
-          detectedStock = aiResolved;
-          priceBundle = await fetchYahooPrices(detectedStock.yahoo, chartAnchorDate, priceHint);
-          anchorPoint =
-            priceBundle.prices.find((p) => p.date === chartAnchorDate) ||
-            priceBundle.prices[priceBundle.prices.length - 1];
-        }
-      }
-      const finalStockName = requestedStockName
-        ? detectedStock.name
-        : unsafeStockOverride
-        ? detectedStock.name
-        : signal.stockNameOverride;
-      const finalSymbol = requestedStockName
-        ? detectedStock.symbol
-        : unsafeStockOverride
-        ? detectedStock.symbol
-        : signal.symbolOverride || detectedStock.symbol;
-
-      const sanity = runSanityChecks({
+      const payload = await runAnalysisPipeline({
+        videoId: meta.videoId,
+        youtubeUrl: videoId ? `https://youtu.be/${meta.videoId}` : videoUrl,
+        videoTitle: meta.title,
+        analystName: meta.author,
+        channelName: meta.author,
         publishDate: meta.publishDate,
-        action: signal.action,
-        entryPrice: signal.entryPrice,
-        targetPrice: signal.targetPrice,
-        stopLoss: signal.stopLoss,
+        shortDescription: meta.shortDescription,
+        requestedStockName,
+        originalTranscript,
+        englishTranslation,
+        detectedLanguage,
+        transcriptionMethod,
+        transcriptSource: transcriptionMethod,
+        whisperUsed,
+        transcriptionError,
+        whisperApiKey,
+        rawSegments,
+        rawTlSegments,
+        resolvedFromChannel,
+        channelRecentVideos,
+        t0,
       });
 
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(
-        JSON.stringify({
-          videoId: meta.videoId,
-          youtubeUrl: videoId ? `https://youtu.be/${meta.videoId}` : videoUrl,
-          resolvedFromChannel,
-          channelRecentVideos,
-          videoTitle: meta.title,
-          analystName: meta.author,
-          channelName: meta.author,
-          publishDate: meta.publishDate,
-          chartAnchorDate,
-          isDateVerified: Boolean(meta.publishDate),
-          stockId: detectedStock.stockId,
-          stockName: finalStockName,
-          symbol: finalSymbol,
-          unitPrefix: detectedStock.unitPrefix,
-          primaryStock: detectedStock.primaryStock || {
-            stockId: detectedStock.stockId,
-            name: finalStockName,
-            symbol: finalSymbol,
-            yahoo: detectedStock.yahoo,
-            transcriptMentions: 0,
-            titleMentions: 0,
-            hashtagMentions: 0,
-            descMentions: 0,
-            totalMentions: 0,
-            score: 0,
-            confidence: detectedStock.confidence ?? 0.5,
-          },
-          stockConfidence: detectedStock.confidence ?? 0.5,
-          detectedStocks: detectedStock.detectedStocks || [],
-          priceSeries: priceBundle.prices,
-          priceSource: priceBundle.source,
-          originalTranscript,
-          englishTranslation,
-          detectedLanguage,
-          transcriptionMethod,
-          whisperUsed,
-          transcriptionError,
-          elapsedMs: Date.now() - t0,
-          signal,
-          sanityChecks: sanity.checks,
-          requiresManualVerification: sanity.requiresManualVerification,
-        })
-      );
+      res.end(JSON.stringify(payload));
     } catch (err) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.writeHead(err?.statusCode || 500, { 'Content-Type': 'application/json' });
       res.end(
         JSON.stringify({
           error: err instanceof Error ? err.message : 'Unexpected transcription server error',
+        })
+      );
+    }
+    return;
+  }
+
+  if (req.url === '/api/analyze-mp4' && req.method === 'POST') {
+    const t0 = Date.now();
+    try {
+      const contentType = String(req.headers['content-type'] || '');
+      let mp4Buffer = null;
+      let fileName = 'upload.mp4';
+      let mimeType = 'video/mp4';
+      let requestedStockName = '';
+      let whisperApiKey = (process.env.OPENAI_API_KEY || '').trim();
+
+      if (contentType.includes('multipart/form-data')) {
+        const rawBuf = await readRawBuffer(req, MAX_MP4_UPLOAD_BYTES);
+        const parsed = parseMultipartMp4(rawBuf, contentType);
+        if (!parsed?.fileBuffer || parsed.fileBuffer.length === 0) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Please upload a valid .mp4 video file.' }));
+          return;
+        }
+        mp4Buffer = parsed.fileBuffer;
+        fileName = parsed.fileName || 'upload.mp4';
+        mimeType = parsed.mimeType || 'video/mp4';
+        requestedStockName = String(parsed.fields?.stockName || '').trim();
+        if (parsed.fields?.whisperApiKey) {
+          whisperApiKey = String(parsed.fields.whisperApiKey).trim();
+        }
+      } else {
+        const body = await readJsonBody(req);
+        const base64 = String(body.mp4Base64 || '').trim();
+        if (!base64) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Please upload a valid .mp4 video file.' }));
+          return;
+        }
+        mp4Buffer = Buffer.from(base64, 'base64');
+        fileName = String(body.fileName || 'upload.mp4');
+        mimeType = String(body.mimeType || 'video/mp4');
+        requestedStockName = String(body.stockName || '').trim();
+        if (body.whisperApiKey) whisperApiKey = String(body.whisperApiKey).trim();
+      }
+
+      const isMp4 = /\.mp4$/i.test(fileName) || mimeType.toLowerCase().includes('mp4');
+      const isMp3 = /\.mp3$/i.test(fileName) || mimeType.toLowerCase().includes('mpeg') || mimeType.toLowerCase().includes('mp3');
+      if (!isMp4 && !isMp3) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Only .mp4 and .mp3 files are supported for media upload.' }));
+        return;
+      }
+
+      if (!whisperApiKey) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: 'OpenAI Whisper API key (OPENAI_API_KEY) is required on the server to transcribe uploaded MP4/MP3 files.',
+          })
+        );
+        return;
+      }
+
+      const extracted = isMp3
+        ? {
+            chunks: splitBufferChunks(mp4Buffer, WHISPER_MAX_CHUNK_BYTES),
+            mime: 'audio/mpeg',
+            ext: 'mp3',
+          }
+        : await extractAudioFromMp4Buffer(mp4Buffer);
+      const transcribed = await transcribeAudioChunksWithWhisper(
+        extracted.chunks,
+        extracted.mime,
+        extracted.ext,
+        whisperApiKey
+      );
+
+      const sourceLabel = isMp3 ? 'MP3 Upload' : 'MP4 Upload';
+      const cleanTitle = fileName.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim() || `${sourceLabel} Analyst Clip`;
+      const todayIso = new Date().toISOString().slice(0, 10);
+
+      const payload = await runAnalysisPipeline({
+        videoId: `${isMp3 ? 'mp3' : 'mp4'}-${Date.now()}`,
+        youtubeUrl: '',
+        videoTitle: cleanTitle,
+        analystName: sourceLabel,
+        channelName: sourceLabel,
+        publishDate: todayIso,
+        shortDescription: '',
+        requestedStockName,
+        originalTranscript: transcribed.originalText,
+        englishTranslation: transcribed.englishText,
+        detectedLanguage: transcribed.detectedLanguage,
+        transcriptionMethod: sourceLabel,
+        transcriptSource: sourceLabel,
+        whisperUsed: true,
+        transcriptionError: '',
+        whisperApiKey,
+        rawSegments: transcribed.segments || [],
+        rawTlSegments: transcribed.tlSegments || [],
+        t0,
+      });
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(payload));
+    } catch (err) {
+      res.writeHead(err?.statusCode || 500, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          error: err instanceof Error ? err.message : 'Failed to process uploaded MP4 video.',
         })
       );
     }
@@ -2345,8 +3073,11 @@ export async function handleRequest(req, res) {
 }
 
 const server = http.createServer(handleRequest);
+const isMainModule =
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
-if (!process.env.VERCEL) {
+if (!process.env.VERCEL && isMainModule) {
   server.listen(PORT, '127.0.0.1', () => {
     console.log(`StockLens AI listening on http://127.0.0.1:${PORT}`);
   });

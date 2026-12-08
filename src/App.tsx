@@ -147,7 +147,8 @@ export function App() {
       if (cleaned[stockSeries.stockId]) return cleaned;
       const latest = stockSeries.prices[stockSeries.prices.length - 1];
       const previous = stockSeries.prices[stockSeries.prices.length - 2] ?? latest;
-      const chg = previous?.close ? ((latest.close - previous.close) / previous.close) * 100 : 0;
+      const chg =
+        latest && previous?.close ? ((latest.close - previous.close) / previous.close) * 100 : 0;
       return {
         ...cleaned,
         [stockSeries.stockId]: {
@@ -161,7 +162,7 @@ export function App() {
           badgeColor: 'from-sky-500 to-indigo-600',
           currentPrice: latest?.close ?? recommendation.entryPrice,
           changePct: Number(chg.toFixed(2)),
-          businessOverview: `Dynamically added from YouTube video "${recommendation.videoTitle}". Graph uses ${payload.priceSource}.`,
+          businessOverview: `Dynamically added from "${recommendation.videoTitle}". Graph status: ${payload.priceSource}.`,
           fundamentals: {
             marketCap: 'Live Ticker',
             peRatio: '—',
@@ -170,8 +171,11 @@ export function App() {
             revenueGrowth: '—',
           },
           technicals: {
-            rsi14: `${latest?.rsi14 ?? 52}`,
-            dma10: `${stockSeries.unitPrefix}${latest?.dma10 ?? recommendation.entryPrice}`,
+            rsi14: `${latest?.rsi14 ?? '—'}`,
+            dma10:
+              latest?.dma10 !== undefined
+                ? `${stockSeries.unitPrefix}${latest.dma10}`
+                : 'Unavailable',
             dma50: '—',
             trendSignal: recommendation.actionLabel,
             supportResistance: `Tgt: ${recommendation.targetLabel} · SL: ${recommendation.stopLossLabel}`,
