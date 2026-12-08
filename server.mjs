@@ -818,7 +818,7 @@ async function downloadAudioBuffer(audioInput, audioMime, userAgent) {
         lastErr = new Error('Downloaded audio stream was empty');
         continue;
       }
-      // OpenAI Whisper max upload size is 25MB
+      // Whisper API upload limit is 25MB
       const maxBytes = 24 * 1024 * 1024;
       const sliced = arrayBuf.byteLength > maxBytes ? arrayBuf.slice(0, maxBytes) : arrayBuf;
       const effectiveMime =
@@ -841,7 +841,112 @@ async function downloadAudioBuffer(audioInput, audioMime, userAgent) {
   throw lastErr;
 }
 
+function hasTranscriptionApiKey(openAiApiKey = '') {
+  return Boolean(process.env.GROQ_API_KEY?.trim() || openAiApiKey.trim());
+}
+
+function getTranscriptionProviderName() {
+  return process.env.GROQ_API_KEY?.trim() ? 'Groq Whisper Large V3' : 'OpenAI Whisper';
+}
+
+async function callGroqTranscribeAndTranslate(audioBuffer, mime, ext, apiKey) {
+  const buildForm = (translation = false) => {
+    const blob = new Blob([audioBuffer], { type: mime });
+    const form = new FormData();
+    form.append('file', blob, `audio.${ext}`);
+    form.append('model', 'whisper-large-v3');
+    form.append('response_format', translation ? 'json' : 'verbose_json');
+    if (!translation) {
+      form.append('timestamp_granularities[]', 'segment');
+      form.append('timestamp_granularities[]', 'word');
+    }
+    return form;
+  };
+
+  const headers = { Authorization: `Bearer ${apiKey}` };
+  const [transRes, tlRes] = await Promise.all([
+    fetchWithRetry(
+      'https://api.groq.com/openai/v1/audio/transcriptions',
+      { method: 'POST', headers, body: buildForm() },
+      { retries: 2, timeoutMs: 45000 }
+    ),
+    fetchWithRetry(
+      'https://api.groq.com/openai/v1/audio/translations',
+      { method: 'POST', headers, body: buildForm(true) },
+      { retries: 2, timeoutMs: 45000 }
+    ),
+  ]);
+
+  if (!transRes.ok) {
+    const details = await transRes.text().catch(() => '');
+    throw new Error(`Groq Whisper transcription API error (${transRes.status}): ${details}`);
+  }
+
+  const transJson = await transRes.json();
+  const originalText = String(transJson.text || '').trim();
+  const detectedLanguage = String(transJson.language || 'unknown');
+  const rawSegments = (transJson.segments || []).map((segment) => ({
+    start: Number(segment.start ?? 0),
+    end: Number(segment.end ?? (segment.start ?? 0) + 3),
+    text: String(segment.text || '').trim(),
+    words: [],
+  }));
+  const rawWords = (transJson.words || [])
+    .map((word) => ({
+      text: String(word.word || word.text || '').trim(),
+      start: Number(word.start ?? 0),
+      end: Number(word.end ?? (word.start ?? 0) + 0.3),
+    }))
+    .filter((word) => word.text);
+
+  let englishText = originalText;
+  let tlSegments = [];
+  if (detectedLanguage.toLowerCase() !== 'english' && detectedLanguage.toLowerCase() !== 'en') {
+    if (tlRes.ok) {
+      const tlJson = await tlRes.json();
+      englishText = String(tlJson.text || '').trim() || originalText;
+      tlSegments = (tlJson.segments || []).map((segment) => ({
+        start: Number(segment.start ?? 0),
+        end: Number(segment.end ?? (segment.start ?? 0) + 3),
+        text: String(segment.text || '').trim(),
+      }));
+    } else {
+      const details = await tlRes.text().catch(() => '');
+      englishText = await translateTextToEnglish(originalText, detectedLanguage, '');
+      if (!englishText || englishText === originalText) {
+        throw new Error(`Groq Whisper translation API error (${tlRes.status}): ${details}`);
+      }
+    }
+  }
+
+  for (const word of rawWords) {
+    const segment = rawSegments.find(
+      (item) => word.start >= item.start - 0.15 && word.start <= item.end + 0.15
+    );
+    if (segment) segment.words.push(word);
+  }
+
+  if (rawSegments.length === 0 && rawWords.length > 0) {
+    rawSegments.push({
+      start: rawWords[0].start,
+      end: rawWords[rawWords.length - 1].end,
+      text: originalText,
+      words: rawWords,
+    });
+  }
+  if (!originalText) {
+    throw new Error('Groq Whisper returned an empty transcript.');
+  }
+
+  return { originalText, englishText, detectedLanguage, segments: rawSegments, tlSegments };
+}
+
 async function callWhisperTranscribeAndTranslate(audioBuffer, mime, ext, apiKey) {
+  const groqApiKey = (process.env.GROQ_API_KEY || '').trim();
+  if (groqApiKey) {
+    return callGroqTranscribeAndTranslate(audioBuffer, mime, ext, groqApiKey);
+  }
+
   const buildForm = (includeVerbose) => {
     const blob = new Blob([audioBuffer], { type: mime });
     const form = new FormData();
@@ -2568,6 +2673,8 @@ export async function handleRequest(req, res) {
       JSON.stringify({
         ok: true,
         hasEnvWhisperKey: Boolean(process.env.OPENAI_API_KEY),
+        hasEnvGroqKey: Boolean(process.env.GROQ_API_KEY),
+        hasEnvTranscriptionKey: hasTranscriptionApiKey(),
       })
     );
     return;
@@ -2586,7 +2693,9 @@ export async function handleRequest(req, res) {
       const requestedStockName = rawStockName || (!looksLikeUrlOrId ? rawVideoUrl : '');
       const videoUrl = looksLikeUrlOrId ? rawVideoUrl : '';
       const whisperApiKey = (body.whisperApiKey || process.env.OPENAI_API_KEY || '').trim();
-      const preferWhisper = body.preferWhisper !== undefined ? Boolean(body.preferWhisper) : Boolean(whisperApiKey);
+      const hasTranscriptionKey = hasTranscriptionApiKey(whisperApiKey);
+      const preferWhisper =
+        body.preferWhisper !== undefined ? Boolean(body.preferWhisper) : hasTranscriptionKey;
       const uploadedAudioBase64 = body.uploadedAudioBase64 || null;
       const uploadedAudioMime = body.uploadedAudioMime || 'audio/mpeg';
       const uploadedAudioName = body.uploadedAudioName || 'upload.mp3';
@@ -2750,11 +2859,11 @@ export async function handleRequest(req, res) {
 
       // Path A: Direct uploaded audio/video file -> Whisper AI
       if (uploadedAudioBase64) {
-        if (!whisperApiKey) {
+        if (!hasTranscriptionKey) {
           res.writeHead(400, { 'Content-Type': 'application/json' });
           res.end(
             JSON.stringify({
-              error: 'Whisper API key is required to transcribe an uploaded audio/video file.',
+              error: 'Set GROQ_API_KEY or OPENAI_API_KEY on the server to transcribe uploaded audio/video.',
             })
           );
           return;
@@ -2767,14 +2876,14 @@ export async function handleRequest(req, res) {
         detectedLanguage = w.detectedLanguage;
         rawSegments = w.segments || [];
         rawTlSegments = w.tlSegments || [];
-        transcriptionMethod = 'OpenAI Whisper AI (Uploaded Video/Audio)';
+        transcriptionMethod = `${getTranscriptionProviderName()} (Uploaded Video/Audio)`;
         whisperUsed = true;
       } else if (isDirectMediaUrl) {
-        if (!whisperApiKey) {
+        if (!hasTranscriptionKey) {
           res.writeHead(400, { 'Content-Type': 'application/json' });
           res.end(
             JSON.stringify({
-              error: 'Whisper API key is required to transcribe a direct video/audio URL.',
+              error: 'Set GROQ_API_KEY or OPENAI_API_KEY on the server to transcribe direct audio/video URLs.',
             })
           );
           return;
@@ -2791,7 +2900,7 @@ export async function handleRequest(req, res) {
         detectedLanguage = w.detectedLanguage;
         rawSegments = w.segments || [];
         rawTlSegments = w.tlSegments || [];
-        transcriptionMethod = 'OpenAI Whisper AI (Direct Video URL)';
+        transcriptionMethod = `${getTranscriptionProviderName()} (Direct Video URL)`;
         whisperUsed = true;
       } else {
         const audioSources = meta.audioCandidates?.length
@@ -2820,9 +2929,9 @@ export async function handleRequest(req, res) {
         };
 
         // Path B: If Whisper API key is active & preferred, run Whisper AI on YouTube audio first
-        if (preferWhisper && whisperApiKey && audioSources.length > 0) {
+        if (preferWhisper && hasTranscriptionKey && audioSources.length > 0) {
           try {
-            await tryWhisperFallback('OpenAI Whisper AI (YouTube Audio)');
+            await tryWhisperFallback(`${getTranscriptionProviderName()} (YouTube Audio)`);
           } catch (err) {
             transcriptionError = err instanceof Error ? err.message : String(err);
           }
@@ -2849,9 +2958,9 @@ export async function handleRequest(req, res) {
         }
 
         // Path D: If captions failed and Whisper wasn't tried yet (or had no URLs earlier), run Whisper now
-        if (!originalTranscript && !whisperAttempted && whisperApiKey && audioSources.length > 0) {
+        if (!originalTranscript && !whisperAttempted && hasTranscriptionKey && audioSources.length > 0) {
           try {
-            await tryWhisperFallback('OpenAI Whisper AI (Caption Fallback)');
+            await tryWhisperFallback(`${getTranscriptionProviderName()} (Caption Fallback)`);
           } catch (err) {
             transcriptionError = err instanceof Error ? err.message : String(err);
           }
@@ -2890,7 +2999,7 @@ export async function handleRequest(req, res) {
           const fallbackText = `${meta.title}. ${meta.shortDescription}`.trim();
           originalTranscript = fallbackText;
           englishTranslation = await translateTextToEnglish(fallbackText, 'auto', whisperApiKey);
-          transcriptionMethod = whisperApiKey
+          transcriptionMethod = hasTranscriptionKey
             ? 'Metadata Fallback (Whisper & Captions unavailable)'
             : 'Metadata Fallback (YouTube captions unavailable)';
           if (process.env.VERCEL && !transcriptionError) {
@@ -2985,11 +3094,11 @@ export async function handleRequest(req, res) {
         return;
       }
 
-      if (!whisperApiKey) {
+      if (!hasTranscriptionApiKey(whisperApiKey)) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(
           JSON.stringify({
-            error: 'OpenAI Whisper API key (OPENAI_API_KEY) is required on the server to transcribe uploaded MP4/MP3 files.',
+            error: 'Set GROQ_API_KEY or OPENAI_API_KEY on the server to transcribe uploaded MP4/MP3 files.',
           })
         );
         return;
@@ -3025,7 +3134,7 @@ export async function handleRequest(req, res) {
         originalTranscript: transcribed.originalText,
         englishTranslation: transcribed.englishText,
         detectedLanguage: transcribed.detectedLanguage,
-        transcriptionMethod: sourceLabel,
+        transcriptionMethod: `${getTranscriptionProviderName()} (${sourceLabel})`,
         transcriptSource: sourceLabel,
         whisperUsed: true,
         transcriptionError: '',
