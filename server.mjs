@@ -41,7 +41,7 @@ const STOCK_CATALOG = [
   { stockId: 'ZOMATO', name: 'Eternal (Zomato)', symbol: 'ETERNAL', yahoo: 'ETERNAL.NS', unitPrefix: '₹', keywords: ['zomato', 'eternal'] },
   { stockId: 'BAJFINANCE', name: 'Bajaj Finance', symbol: 'BAJFINANCE', yahoo: 'BAJFINANCE.NS', unitPrefix: '₹', keywords: ['bajaj finance', 'bajfinance'] },
   { stockId: 'HAL', name: 'Hindustan Aeronautics', symbol: 'HAL', yahoo: 'HAL.NS', unitPrefix: '₹', keywords: ['hindustan aeronautics', 'hal share', 'hal stock'] },
-  { stockId: 'BEL', name: 'Bharat Electronics', symbol: 'BEL', yahoo: 'BEL.NS', unitPrefix: '₹', keywords: ['bharat electronics', 'bel share', 'bel stock'] },
+  { stockId: 'BEL', name: 'Bharat Electronics', symbol: 'BEL', yahoo: 'BEL.NS', unitPrefix: '₹', keywords: ['bharat electronics', 'bel', 'bel share', 'bel stock'] },
   { stockId: 'MAZDOCK', name: 'Mazagon Dock', symbol: 'MAZDOCK', yahoo: 'MAZDOCK.NS', unitPrefix: '₹', keywords: ['mazagon dock', 'mazdock'] },
   { stockId: 'IRCTC', name: 'IRCTC', symbol: 'IRCTC', yahoo: 'IRCTC.NS', unitPrefix: '₹', keywords: ['irctc'] },
   { stockId: 'IRFC', name: 'IRFC', symbol: 'IRFC', yahoo: 'IRFC.NS', unitPrefix: '₹', keywords: ['irfc'] },
