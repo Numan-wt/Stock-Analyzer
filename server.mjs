@@ -2328,35 +2328,23 @@ async function extractAudioFromMp4Buffer(mp4Buffer) {
     return { ...ffAudio, chunks: splitBufferChunks(ffAudio.buffer, WHISPER_MAX_CHUNK_BYTES) };
   }
 
-  // 2. Pure-JS ISO-BMFF AAC audio track extraction (drops video track cleanly)
-  const aacAudio = extractAacFromMp4Boxes(mp4Buffer);
-  if (aacAudio) {
-    const chunks = [];
-    let currentParts = [];
-    let currentSize = 0;
-    for (let i = 0; i < aacAudio.frames.length; i += 2) {
-      const hdr = aacAudio.frames[i];
-      const payload = aacAudio.frames[i + 1];
-      const unitLen = hdr.length + payload.length;
-      if (currentSize > 0 && currentSize + unitLen > WHISPER_MAX_CHUNK_BYTES) {
-        chunks.push(Buffer.concat(currentParts));
-        currentParts = [];
-        currentSize = 0;
-      }
-      currentParts.push(hdr, payload);
-      currentSize += unitLen;
-    }
-    if (currentParts.length > 0) chunks.push(Buffer.concat(currentParts));
-    return { buffer: aacAudio.buffer, mime: 'audio/aac', ext: 'aac', chunks };
-  }
-
-  // 3. Direct MP4 container pass-through for Whisper (supported by Whisper up to 24MB)
+  // Groq and OpenAI accept MP4 containers, but not raw AAC elementary streams.
   if (mp4Buffer.length <= 24 * 1024 * 1024) {
     return { buffer: mp4Buffer, mime: 'video/mp4', ext: 'mp4', chunks: [mp4Buffer] };
   }
 
+  // 2. Pure-JS ISO-BMFF AAC audio track extraction (drops video track cleanly)
+  const aacAudio = extractAacFromMp4Boxes(mp4Buffer);
+  if (aacAudio) {
+    const err = new Error(
+      'This MP4 is larger than 24 MB and needs ffmpeg to convert its AAC audio into a supported format. Install ffmpeg on the server or upload an MP4 smaller than 24 MB.'
+    );
+    err.statusCode = 413;
+    throw err;
+  }
+
   const err = new Error(
-    'Large MP4 file (>24 MB) requires ffmpeg or an AAC audio track for audio extraction.'
+    'This MP4 is larger than 24 MB and could not be converted to a supported audio format. Install ffmpeg on the server or upload an MP4 smaller than 24 MB.'
   );
   err.statusCode = 413;
   throw err;

@@ -30,5 +30,7 @@ project's **Storage** settings, connect it to the project, and add its
 `BLOB_READ_WRITE_TOKEN` environment variable so the upload-token endpoint can
 authorize browser uploads. The connected store also supplies the server-side
 credentials needed to read and delete uploads. Enable the store for the
-environments you deploy to, then redeploy. Uploads are limited to 100 MB and
-automatically expire after one day if analysis does not complete.
+environments you deploy to, then redeploy. Blob staging accepts files up to
+100 MB and automatically expires unfinished uploads after one day. Without
+`ffmpeg` on the server, MP4 analysis is limited to 24 MB: larger videos need
+audio transcoding before Whisper can process them.
