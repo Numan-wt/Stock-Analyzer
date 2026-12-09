@@ -22,3 +22,13 @@ Variables**, enable it for the environments you use, then redeploy. YouTube
 word-level highlighting requires the server to obtain and transcribe the video's
 audio; if only caption text is available, the app can only highlight caption
 segments.
+
+Vercel Functions limit incoming request bodies to 4.5 MB. This app therefore
+uploads MP4/MP3 files directly from the browser to Vercel Blob and sends only the
+Blob path to the analysis function. Create a **private Blob store** in the
+project's **Storage** settings, connect it to the project, and add its
+`BLOB_READ_WRITE_TOKEN` environment variable so the upload-token endpoint can
+authorize browser uploads. The connected store also supplies the server-side
+credentials needed to read and delete uploads. Enable the store for the
+environments you deploy to, then redeploy. Uploads are limited to 100 MB and
+automatically expire after one day if analysis does not complete.

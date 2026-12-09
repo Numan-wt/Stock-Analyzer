@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { upload } from '@vercel/blob/client';
 import {
   Area,
   CartesianGrid,
@@ -867,6 +868,11 @@ export const VideoAnalyzerPanel: React.FC<VideoAnalyzerPanelProps> = ({
 
   const parseApiPayload = (rawText: string, status: number, fallbackError: string) => {
     const trimmed = rawText.trim();
+    if (status === 413) {
+      throw new Error(
+        'The server rejected this media upload (HTTP 413). For Vercel, configure Blob Storage direct uploads and redeploy.'
+      );
+    }
     if (!trimmed) {
       throw new Error(
         `Backend server returned an empty response (HTTP ${status}). Make sure the API server is running or try again.`
@@ -973,6 +979,60 @@ export const VideoAnalyzerPanel: React.FC<VideoAnalyzerPanelProps> = ({
     setIsAnalyzing(true);
     setUploadProgress(0);
     setUploadStage(isMp3 ? 'Uploading MP3...' : 'Uploading MP4...');
+
+    const isLocalHost = ['localhost', '127.0.0.1', '::1'].includes(window.location.hostname);
+    if (!isLocalHost) {
+      const extension = isMp3 ? 'mp3' : 'mp4';
+      const safeFileName = file.name
+        .replace(/[^a-zA-Z0-9._-]/g, '_')
+        .replace(/\.(mp4|mp3)$/i, '') || 'upload';
+      upload(`stock-video-uploads/${crypto.randomUUID()}-${safeFileName}.${extension}`, file, {
+        access: 'private',
+        handleUploadUrl: '/api/blob-upload',
+        contentType: isMp3 ? 'audio/mpeg' : 'video/mp4',
+        multipart: file.size > 5 * 1024 * 1024,
+        onUploadProgress: ({ percentage }) => {
+          const pct = Math.min(100, Math.round(percentage));
+          setUploadProgress(pct);
+          if (pct >= 100) {
+            setUploadStage(isMp3 ? 'Transcribing MP3 audio...' : 'Extracting audio & transcribing...');
+          }
+        },
+      })
+        .then(async (blob) => {
+          const response = await fetch('/api/analyze-mp4', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              blobPathname: blob.pathname,
+              fileName: file.name,
+              mimeType: isMp3 ? 'audio/mpeg' : 'video/mp4',
+            }),
+          });
+          const rawText = await response.text();
+          const json = parseApiPayload(
+            rawText,
+            response.status,
+            `${isMp3 ? 'MP3' : 'MP4'} analysis failed (HTTP ${response.status})`
+          );
+          const payload = buildRecommendationFromApi(json);
+          setLastResult(payload);
+          onVideoAnalyzed(payload);
+        })
+        .catch((err) => {
+          setErrorMsg(
+            err instanceof Error
+              ? err.message
+              : `Failed to process uploaded ${isMp3 ? 'MP3' : 'MP4'} file.`
+          );
+        })
+        .finally(() => {
+          setIsAnalyzing(false);
+          setUploadProgress(null);
+          setUploadStage('');
+        });
+      return;
+    }
 
     const formData = new FormData();
     formData.append('file', file, file.name);

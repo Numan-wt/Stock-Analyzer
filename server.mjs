@@ -4,6 +4,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, URL } from 'node:url';
+import { del as deleteBlob, get as getBlob } from '@vercel/blob';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DIST_DIR = path.join(__dirname, 'dist');
@@ -2003,6 +2004,32 @@ function runSanityChecks({ publishDate, action, entryPrice, targetPrice, stopLos
 const MAX_MP4_UPLOAD_BYTES = 100 * 1024 * 1024;
 const WHISPER_MAX_CHUNK_BYTES = 20 * 1024 * 1024;
 
+function isUploadedBlobPath(pathname) {
+  return /^stock-video-uploads\/[a-zA-Z0-9._-]+$/.test(pathname);
+}
+
+async function readUploadedBlob(pathname) {
+  if (!isUploadedBlobPath(pathname)) {
+    const err = new Error('Invalid uploaded media reference.');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const blob = await getBlob(pathname, { access: 'private' });
+  if (!blob || blob.statusCode !== 200 || !blob.stream) {
+    const err = new Error('Uploaded media was not found or has expired. Please upload it again.');
+    err.statusCode = 404;
+    throw err;
+  }
+  if (blob.blob.size > MAX_MP4_UPLOAD_BYTES) {
+    const err = new Error('Media file exceeds the 100 MB upload limit.');
+    err.statusCode = 413;
+    throw err;
+  }
+
+  return Buffer.from(await new Response(blob.stream).arrayBuffer());
+}
+
 function readRawBuffer(req, maxBytes = MAX_MP4_UPLOAD_BYTES) {
   if (req.body !== undefined) {
     if (Buffer.isBuffer(req.body)) return Promise.resolve(req.body);
@@ -3048,6 +3075,7 @@ export async function handleRequest(req, res) {
 
   if (req.url === '/api/analyze-mp4' && req.method === 'POST') {
     const t0 = Date.now();
+    let blobPathname = '';
     try {
       const contentType = String(req.headers['content-type'] || '');
       let mp4Buffer = null;
@@ -3073,17 +3101,30 @@ export async function handleRequest(req, res) {
         }
       } else {
         const body = await readJsonBody(req);
-        const base64 = String(body.mp4Base64 || '').trim();
-        if (!base64) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Please upload a valid .mp4 video file.' }));
-          return;
+        const requestedBlobPathname = String(body.blobPathname || '').trim();
+        if (requestedBlobPathname) {
+          if (!isUploadedBlobPath(requestedBlobPathname)) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Invalid uploaded media reference.' }));
+            return;
+          }
+          blobPathname = requestedBlobPathname;
+          mp4Buffer = await readUploadedBlob(blobPathname);
+          fileName = String(body.fileName || 'upload.mp4');
+          mimeType = String(body.mimeType || 'video/mp4');
+        } else {
+          const base64 = String(body.mp4Base64 || '').trim();
+          if (!base64) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Please upload a valid .mp4 video file.' }));
+            return;
+          }
+          mp4Buffer = Buffer.from(base64, 'base64');
+          fileName = String(body.fileName || 'upload.mp4');
+          mimeType = String(body.mimeType || 'video/mp4');
+          requestedStockName = String(body.stockName || '').trim();
+          if (body.whisperApiKey) whisperApiKey = String(body.whisperApiKey).trim();
         }
-        mp4Buffer = Buffer.from(base64, 'base64');
-        fileName = String(body.fileName || 'upload.mp4');
-        mimeType = String(body.mimeType || 'video/mp4');
-        requestedStockName = String(body.stockName || '').trim();
-        if (body.whisperApiKey) whisperApiKey = String(body.whisperApiKey).trim();
       }
 
       const isMp4 = /\.mp4$/i.test(fileName) || mimeType.toLowerCase().includes('mp4');
@@ -3153,6 +3194,14 @@ export async function handleRequest(req, res) {
           error: err instanceof Error ? err.message : 'Failed to process uploaded MP4 video.',
         })
       );
+    } finally {
+      if (blobPathname) {
+        try {
+          await deleteBlob(blobPathname);
+        } catch (cleanupError) {
+          console.error('Failed to remove processed media from Vercel Blob:', cleanupError);
+        }
+      }
     }
     return;
   }
