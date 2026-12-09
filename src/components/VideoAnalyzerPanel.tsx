@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { upload } from '@vercel/blob/client';
+import { put } from '@vercel/blob/client';
 import {
   Area,
   CartesianGrid,
@@ -983,22 +983,50 @@ export const VideoAnalyzerPanel: React.FC<VideoAnalyzerPanelProps> = ({
     const isLocalHost = ['localhost', '127.0.0.1', '::1'].includes(window.location.hostname);
     if (!isLocalHost) {
       const extension = isMp3 ? 'mp3' : 'mp4';
-      const safeFileName = file.name
-        .replace(/[^a-zA-Z0-9._-]/g, '_')
-        .replace(/\.(mp4|mp3)$/i, '') || 'upload';
-      upload(`stock-video-uploads/${crypto.randomUUID()}-${safeFileName}.${extension}`, file, {
-        access: 'private',
-        handleUploadUrl: '/api/blob-upload',
-        contentType: isMp3 ? 'audio/mpeg' : 'video/mp4',
-        multipart: file.size > 5 * 1024 * 1024,
-        onUploadProgress: ({ percentage }) => {
-          const pct = Math.min(100, Math.round(percentage));
-          setUploadProgress(pct);
-          if (pct >= 100) {
-            setUploadStage(isMp3 ? 'Transcribing MP3 audio...' : 'Extracting audio & transcribing...');
-          }
-        },
+      const pathname = `stock-video-uploads/${crypto.randomUUID()}.${extension}`;
+      const multipart = file.size > 5 * 1024 * 1024;
+      fetch('/api/blob-upload', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          type: 'blob.generate-client-token',
+          payload: { pathname, clientPayload: null, multipart },
+        }),
       })
+        .then(async (response) => {
+          const rawText = await response.text();
+          let tokenResponse: { clientToken?: string; error?: string };
+          try {
+            tokenResponse = JSON.parse(rawText) as { clientToken?: string; error?: string };
+          } catch {
+            throw new Error(
+              `Upload authorization returned a non-JSON response (HTTP ${response.status}).`
+            );
+          }
+          if (!response.ok) {
+            throw new Error(
+              tokenResponse.error || `Upload authorization failed (HTTP ${response.status}).`
+            );
+          }
+          if (!tokenResponse.clientToken) {
+            throw new Error('Upload authorization did not return a client token.');
+          }
+          return put(pathname, file, {
+            access: 'private',
+            token: tokenResponse.clientToken,
+            contentType: isMp3 ? 'audio/mpeg' : 'video/mp4',
+            multipart,
+            onUploadProgress: ({ percentage }) => {
+              const pct = Math.min(100, Math.round(percentage));
+              setUploadProgress(pct);
+              if (pct >= 100) {
+                setUploadStage(
+                  isMp3 ? 'Transcribing MP3 audio...' : 'Extracting audio & transcribing...'
+                );
+              }
+            },
+          });
+        })
         .then(async (blob) => {
           const response = await fetch('/api/analyze-mp4', {
             method: 'POST',
