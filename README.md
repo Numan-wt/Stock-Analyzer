@@ -34,3 +34,39 @@ environments you deploy to, then redeploy. Blob staging accepts files up to
 100 MB and automatically expires unfinished uploads after one day. Without
 `ffmpeg` on the server, MP4 analysis is limited to 24 MB: larger videos need
 audio transcoding before Whisper can process them.
+
+## Deploy to Google Cloud Run
+
+The app serves its built frontend and API from one Node.js service. From the
+repository root, install and initialize the
+[Google Cloud CLI](https://cloud.google.com/sdk/docs/install), select a Google
+Cloud project with billing enabled, and initialize the CLI:
+
+```powershell
+gcloud auth login
+gcloud config set project YOUR_PROJECT_ID
+gcloud services enable run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com
+```
+
+Then deploy from the repository root:
+
+```powershell
+gcloud run deploy stocklens --source . --region asia-south1 --allow-unauthenticated
+```
+
+Choose a different Cloud Run region if needed. The first deployment may prompt
+to enable required APIs. Cloud Run builds the included Dockerfile, which builds
+the frontend and installs `ffmpeg` for larger video uploads.
+
+To enable transcription, add `GROQ_API_KEY` (recommended) or `OPENAI_API_KEY`
+as a secret in Secret Manager, then attach it to the Cloud Run service as an
+environment variable (`GROQ_API_KEY` or `OPENAI_API_KEY`) and deploy a new
+revision. `SUPADATA_API_KEY` is optional and can improve YouTube transcript
+availability from cloud IP addresses.
+
+The browser-to-server video upload feature uses Vercel Blob. To enable it on
+Cloud Run, create/configure a Vercel Blob store, then add its
+`BLOB_READ_WRITE_TOKEN` to Cloud Run as a Secret Manager-backed environment
+variable. Without that token, the website and YouTube analysis still run, but
+direct MP4/MP3 uploads won't work. Keep all API and Blob credentials in Secret
+Manager; do not put them in frontend variables or source control.

@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, URL } from 'node:url';
 import { del as deleteBlob, get as getBlob } from '@vercel/blob';
+import blobUploadHandler from './api/blob-upload.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DIST_DIR = path.join(__dirname, 'dist');
@@ -18,7 +19,7 @@ const MIME_TYPES = {
   '.ico': 'image/x-icon',
 };
 
-const PORT = Number(process.env.API_PORT || 3001);
+const PORT = Number(process.env.PORT || process.env.API_PORT || 3001);
 
 const STOCK_CATALOG = [
   { stockId: 'NIFTY', name: 'NIFTY 50', symbol: 'NIFTY 50', yahoo: '^NSEI', unitPrefix: '', keywords: ['nifty 50', 'nifty50', 'nifty'] },
@@ -2682,6 +2683,10 @@ export async function handleRequest(req, res) {
     return;
   }
 
+  if (req.url === '/api/blob-upload') {
+    return blobUploadHandler(req, res);
+  }
+
   if (req.url === '/api/health' && req.method === 'GET') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(
@@ -3224,7 +3229,7 @@ const isMainModule =
   path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 if (!process.env.VERCEL && isMainModule) {
-  server.listen(PORT, '127.0.0.1', () => {
-    console.log(`StockLens AI listening on http://127.0.0.1:${PORT}`);
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`StockLens AI listening on port ${PORT}`);
   });
 }
