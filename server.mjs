@@ -725,18 +725,18 @@ async function fetchYouTubePlayerAndMeta(videoId) {
 }
 
 function buildCaptionFetchUrls(baseUrl) {
-  const urls = [];
-  const hasFmt = /[?&]fmt=/.test(baseUrl);
-  const sep = baseUrl.includes('?') ? '&' : '?';
-  if (!hasFmt) {
-    urls.push(`${baseUrl}${sep}fmt=json3`);
-    urls.push(`${baseUrl}${sep}fmt=srv3`);
-  }
-  urls.push(baseUrl);
+  const withParams = (params) => {
+    const url = new URL(baseUrl);
+    for (const [key, value] of Object.entries(params)) {
+      url.searchParams.set(key, value);
+    }
+    return url.toString();
+  };
+  const urls = [withParams({ fmt: 'json3' }), withParams({ fmt: 'srv3' }), baseUrl];
   if (!/[?&]tlang=/.test(baseUrl)) {
-    urls.push(`${baseUrl}${sep}tlang=en&fmt=json3`);
+    urls.push(withParams({ tlang: 'en', fmt: 'json3' }));
   }
-  return urls;
+  return [...new Set(urls)];
 }
 
 async function fetchYouTubeCaptions(captionTracks) {
@@ -3026,6 +3026,16 @@ export async function handleRequest(req, res) {
             transcriptionError =
               'YouTube blocked caption/audio scraping from Vercel cloud IP. Add SUPADATA_API_KEY in Vercel Environment Variables for cloud YouTube transcripts, type the Stock/NIFTY name directly, or run locally (`npm run server`).';
           }
+        }
+
+        if (
+          process.env.VERCEL &&
+          rawSegments.length > 0 &&
+          !rawSegments.some((segment) => segment.words?.length > 0) &&
+          !transcriptionError
+        ) {
+          transcriptionError =
+            'YouTube only provided caption-level timestamps, so word-by-word highlighting is unavailable. Configure GROQ_API_KEY or OPENAI_API_KEY in Vercel and redeploy to enable Whisper word timestamps; if YouTube audio is inaccessible from Vercel, upload the MP4/MP3 instead.';
         }
       }
 
