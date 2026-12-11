@@ -2409,6 +2409,32 @@ async function transcribeAudioChunksWithWhisper(chunks, mime, ext, apiKey) {
   };
 }
 
+export function createApproximateWordTimings(text, start, end) {
+  const tokens = String(text || '').match(/\S+/gu) || [];
+  if (tokens.length === 0) return [];
+
+  const safeStart = Number.isFinite(Number(start)) ? Number(start) : 0;
+  const safeEnd = Math.max(safeStart, Number.isFinite(Number(end)) ? Number(end) : safeStart);
+  const duration = safeEnd - safeStart;
+  const weights = tokens.map((token) => Math.max(1, Array.from(token).length));
+  const totalWeight = weights.reduce((sum, weight) => sum + weight, 0);
+  let elapsedWeight = 0;
+
+  return tokens.map((token, index) => {
+    const wordStart = safeStart + (duration * elapsedWeight) / totalWeight;
+    elapsedWeight += weights[index];
+    const wordEnd =
+      index === tokens.length - 1
+        ? safeEnd
+        : safeStart + (duration * elapsedWeight) / totalWeight;
+    return {
+      text: token,
+      start: Number(wordStart.toFixed(3)),
+      end: Number(wordEnd.toFixed(3)),
+    };
+  });
+}
+
 function buildSyncedTranscriptSegments(rawSegments = [], tlSegments = [], originalText = '', englishText = '') {
   const splitSentences = (txt) =>
     String(txt || '')
@@ -2445,17 +2471,37 @@ function buildSyncedTranscriptSegments(rawSegments = [], tlSegments = [], origin
           syncedEnglish = seg.text;
         }
       }
+      const segmentStart = Number(seg.start.toFixed(2));
+      const segmentEnd = Number(Math.max(seg.start + 0.2, seg.end).toFixed(2));
+      const hasWordTimings = Array.isArray(seg.words) && seg.words.length > 0;
+      const englishSegment =
+        tlSegments.length === rawSegments.length && tlSegments[idx] ? tlSegments[idx] : null;
+      const englishStart = englishSegment
+        ? Number(englishSegment.start.toFixed(2))
+        : segmentStart;
+      const englishEnd = englishSegment
+        ? Number(Math.max(englishStart + 0.2, englishSegment.end).toFixed(2))
+        : segmentEnd;
       return {
         id: idx,
-        start: Number(seg.start.toFixed(2)),
-        end: Number(Math.max(seg.start + 0.2, seg.end).toFixed(2)),
+        start: segmentStart,
+        end: segmentEnd,
         originalText: seg.text,
         englishText: syncedEnglish || seg.text,
-        words: (seg.words || []).map((w) => ({
-          text: w.text,
-          start: Number(w.start.toFixed(2)),
-          end: Number(Math.max(w.start + 0.08, w.end).toFixed(2)),
-        })),
+        words: hasWordTimings
+          ? seg.words.map((w) => ({
+              text: w.text,
+              start: Number(w.start.toFixed(3)),
+              end: Number(Math.max(w.start + 0.02, w.end).toFixed(3)),
+            }))
+          : createApproximateWordTimings(seg.text, segmentStart, segmentEnd),
+        englishWords: createApproximateWordTimings(
+          syncedEnglish || seg.text,
+          englishStart,
+          englishEnd
+        ),
+        wordTimingsEstimated: !hasWordTimings,
+        englishWordTimingsEstimated: true,
       };
     });
   }
@@ -2468,14 +2514,23 @@ function buildSyncedTranscriptSegments(rawSegments = [], tlSegments = [], origin
   const estDuration = Math.max(8, totalWords / 2.4);
   const step = estDuration / count;
 
-  return Array.from({ length: count }, (_, idx) => ({
-    id: idx,
-    start: Number((idx * step).toFixed(2)),
-    end: Number(((idx + 1) * step).toFixed(2)),
-    originalText: origSentences[idx] || origSentences[origSentences.length - 1] || '',
-    englishText: engSentences[idx] || engSentences[engSentences.length - 1] || '',
-    words: [],
-  }));
+  return Array.from({ length: count }, (_, idx) => {
+    const start = Number((idx * step).toFixed(2));
+    const end = Number(((idx + 1) * step).toFixed(2));
+    const original = origSentences[idx] || origSentences[origSentences.length - 1] || '';
+    const translated = engSentences[idx] || engSentences[engSentences.length - 1] || '';
+    return {
+      id: idx,
+      start,
+      end,
+      originalText: original,
+      englishText: translated,
+      words: createApproximateWordTimings(original, start, end),
+      englishWords: createApproximateWordTimings(translated, start, end),
+      wordTimingsEstimated: true,
+      englishWordTimingsEstimated: true,
+    };
+  });
 }
 
 function readJsonBody(req) {
@@ -3031,11 +3086,11 @@ export async function handleRequest(req, res) {
         if (
           process.env.VERCEL &&
           rawSegments.length > 0 &&
-          !rawSegments.some((segment) => segment.words?.length > 0) &&
-          !transcriptionError
+          !rawSegments.some((segment) => segment.words?.length > 0)
         ) {
-          transcriptionError =
-            'YouTube only provided caption-level timestamps, so word-by-word highlighting is unavailable. Configure GROQ_API_KEY or OPENAI_API_KEY in Vercel and redeploy to enable Whisper word timestamps; if YouTube audio is inaccessible from Vercel, upload the MP4/MP3 instead.';
+          const wordTimingNotice =
+            'Word highlights are estimated across each caption because this source has no true word timestamps. Configure GROQ_API_KEY or OPENAI_API_KEY in Vercel for more accurate Whisper timings; if YouTube audio is inaccessible from Vercel, upload the MP4/MP3 instead.';
+          transcriptionError = [transcriptionError, wordTimingNotice].filter(Boolean).join(' ');
         }
       }
 

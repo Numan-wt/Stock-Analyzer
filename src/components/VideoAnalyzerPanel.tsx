@@ -43,6 +43,9 @@ export interface TranscriptSegment {
   originalText: string;
   englishText: string;
   words?: TranscriptWord[];
+  englishWords?: TranscriptWord[];
+  wordTimingsEstimated?: boolean;
+  englishWordTimingsEstimated?: boolean;
 }
 
 export interface AnalyzedVideoPayload {
@@ -717,6 +720,14 @@ const SyncedMediaTranscript: React.FC<SyncedMediaTranscriptProps> = ({
               ? `Click any ${hasWordTimings ? 'word or line' : 'line'} to seek`
               : 'Timestamped segments unavailable for this source'}
           </span>
+          {segments.some(
+            (segment) =>
+              segment.wordTimingsEstimated || segment.englishWordTimingsEstimated
+          ) && (
+            <span className="text-amber-700">
+              Word timing is estimated where exact timestamps are unavailable.
+            </span>
+          )}
           <label className="inline-flex cursor-pointer items-center gap-1.5 font-medium text-slate-700">
             <input
               type="checkbox"
@@ -752,9 +763,7 @@ const SyncedMediaTranscript: React.FC<SyncedMediaTranscriptProps> = ({
                     onClick={() => !words && seekToTime(seg.start)}
                     className={`rounded-md px-2 py-1 transition ${
                       words
-                        ? isActiveSeg
-                          ? 'bg-sky-50/80 ring-1 ring-sky-200'
-                          : 'hover:bg-slate-50'
+                        ? 'hover:bg-slate-50'
                         : isActiveSeg
                           ? 'cursor-pointer bg-amber-100/90 font-medium text-slate-950 ring-1 ring-amber-300'
                           : 'cursor-pointer hover:bg-slate-50'
@@ -772,8 +781,7 @@ const SyncedMediaTranscript: React.FC<SyncedMediaTranscriptProps> = ({
                     </button>
                     {words ? (
                       words.map((w, wIdx) => {
-                        const isActiveWord =
-                          currentTime >= w.start && currentTime <= w.end + 0.08;
+                        const isActiveWord = currentTime >= w.start && currentTime < w.end;
                         return (
                           <span
                             key={wIdx}
@@ -815,6 +823,10 @@ const SyncedMediaTranscript: React.FC<SyncedMediaTranscriptProps> = ({
             {segments.length > 0 ? (
               segments.map((seg, idx) => {
                 const isActiveSeg = idx === activeSegIdx;
+                const words =
+                  Array.isArray(seg.englishWords) && seg.englishWords.length > 0
+                    ? seg.englishWords
+                    : null;
                 return (
                   <div
                     key={seg.id ?? idx}
@@ -823,7 +835,9 @@ const SyncedMediaTranscript: React.FC<SyncedMediaTranscriptProps> = ({
                     }}
                     onClick={() => seekToTime(seg.start)}
                     className={`cursor-pointer rounded-md px-2 py-1 transition ${
-                      isActiveSeg
+                      words
+                        ? 'hover:bg-slate-50'
+                        : isActiveSeg
                         ? 'bg-amber-100/90 font-medium text-slate-950 ring-1 ring-amber-300'
                         : 'hover:bg-slate-50'
                     }`}
@@ -831,7 +845,29 @@ const SyncedMediaTranscript: React.FC<SyncedMediaTranscriptProps> = ({
                     <span className="mr-1.5 font-mono text-[10px] text-slate-400">
                       [{formatSec(seg.start)}]
                     </span>
-                    <span>{seg.englishText || seg.originalText}</span>
+                    {words ? (
+                      words.map((w, wIdx) => {
+                        const isActiveWord = currentTime >= w.start && currentTime < w.end;
+                        return (
+                          <span
+                            key={wIdx}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              seekToTime(w.start);
+                            }}
+                            className={`mr-1 inline-block cursor-pointer rounded px-0.5 transition ${
+                              isActiveWord
+                                ? 'bg-amber-200 font-semibold text-slate-950'
+                                : 'hover:bg-slate-200/70'
+                            }`}
+                          >
+                            {w.text}
+                          </span>
+                        );
+                      })
+                    ) : (
+                      <span>{seg.englishText || seg.originalText}</span>
+                    )}
                   </div>
                 );
               })

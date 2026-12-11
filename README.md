@@ -19,9 +19,10 @@ automatically. Never put API keys in frontend code or commit them.
 
 For Vercel, add `GROQ_API_KEY` under **Project Settings → Environment
 Variables**, enable it for the environments you use, then redeploy. YouTube
-word-level highlighting requires the server to obtain and transcribe the video's
-audio; if only caption text is available, the app can only highlight caption
-segments.
+accurate word-level highlighting requires the server to obtain and transcribe
+the video's audio. If only caption timestamps are available, the app still
+highlights individual words by estimating their timing within each caption;
+these highlights may not match the spoken word exactly.
 
 Vercel Functions limit incoming request bodies to 4.5 MB. This app therefore
 uploads MP4/MP3 files directly from the browser to Vercel Blob and sends only the
