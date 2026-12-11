@@ -54,6 +54,8 @@ type ActiveWordPosition = {
   start: number;
 };
 
+const ENGLISH_HIGHLIGHT_DELAY_SECONDS = 1;
+
 function findActiveWord(
   segments: TranscriptSegment[],
   currentTime: number,
@@ -672,7 +674,12 @@ const SyncedMediaTranscript: React.FC<SyncedMediaTranscriptProps> = ({
     [segments, currentTime]
   );
   const activeEnglishWord = useMemo(
-    () => findActiveWord(segments, currentTime, 'englishWords'),
+    () =>
+      findActiveWord(
+        segments,
+        Math.max(0, currentTime - ENGLISH_HIGHLIGHT_DELAY_SECONDS),
+        'englishWords'
+      ),
     [segments, currentTime]
   );
 
