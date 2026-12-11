@@ -565,6 +565,7 @@ const SyncedMediaTranscript: React.FC<SyncedMediaTranscriptProps> = ({
   useEffect(() => {
     if (mediaKind !== 'youtube' || !videoId) return;
     let cancelled = false;
+    let pollTimer: number | null = null;
 
     loadYouTubeIframeApi().then(() => {
       if (cancelled || !ytContainerRef.current || !window.YT?.Player) return;
@@ -575,7 +576,7 @@ const SyncedMediaTranscript: React.FC<SyncedMediaTranscriptProps> = ({
 
       ytPlayerRef.current = new window.YT.Player(host, {
         videoId,
-        playerVars: { rel: 0, modestbranding: 1, playsinline: 1 },
+        playerVars: { controls: 1, disablekb: 0, rel: 0, modestbranding: 1, playsinline: 1 },
         events: {
           onStateChange: (ev) => {
             if (cancelled) return;
@@ -589,10 +590,16 @@ const SyncedMediaTranscript: React.FC<SyncedMediaTranscriptProps> = ({
           },
         },
       });
+
+      pollTimer = window.setInterval(() => {
+        const time = ytPlayerRef.current?.getCurrentTime?.();
+        if (typeof time === 'number' && Number.isFinite(time)) setCurrentTime(time);
+      }, 50);
     });
 
     return () => {
       cancelled = true;
+      if (pollTimer !== null) window.clearInterval(pollTimer);
       try {
         ytPlayerRef.current?.destroy?.();
       } catch {
@@ -601,27 +608,6 @@ const SyncedMediaTranscript: React.FC<SyncedMediaTranscriptProps> = ({
       ytPlayerRef.current = null;
     };
   }, [mediaKind, videoId]);
-
-  useEffect(() => {
-    if (!isPlaying) return;
-    let frameId = 0;
-    const syncCurrentTime = () => {
-      let time: number | undefined;
-      if (mediaKind === 'youtube') {
-        time = ytPlayerRef.current?.getCurrentTime?.();
-      } else if (mediaKind === 'mp4') {
-        time = videoRef.current?.currentTime;
-      } else if (mediaKind === 'mp3') {
-        time = audioRef.current?.currentTime;
-      }
-
-      if (typeof time === 'number' && Number.isFinite(time)) setCurrentTime(time);
-      frameId = window.requestAnimationFrame(syncCurrentTime);
-    };
-
-    frameId = window.requestAnimationFrame(syncCurrentTime);
-    return () => window.cancelAnimationFrame(frameId);
-  }, [isPlaying, mediaKind, videoId, mediaUrl]);
 
   const seekToTime = (sec: number) => {
     const target = Math.max(0, sec);
