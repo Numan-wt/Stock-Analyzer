@@ -851,6 +851,32 @@ function getTranscriptionProviderName() {
   return process.env.GROQ_API_KEY?.trim() ? 'Groq Whisper Large V3' : 'OpenAI Whisper';
 }
 
+export function normalizeWordTimestamps(transcript) {
+  const topLevelWords = Array.isArray(transcript?.words) ? transcript.words : [];
+  const segmentWords = Array.isArray(transcript?.segments)
+    ? transcript.segments.flatMap((segment) =>
+        Array.isArray(segment?.words) ? segment.words : []
+      )
+    : [];
+  const normalize = (words) =>
+    words
+      .map((word) => ({
+        text: String(word?.word || word?.text || '').trim(),
+        start: Number(word?.start),
+        end: Number(word?.end),
+      }))
+      .filter(
+        (word) =>
+          word.text &&
+          Number.isFinite(word.start) &&
+          Number.isFinite(word.end) &&
+          word.end > word.start
+      );
+  const normalizedTopLevelWords = normalize(topLevelWords);
+
+  return normalizedTopLevelWords.length > 0 ? normalizedTopLevelWords : normalize(segmentWords);
+}
+
 async function callGroqTranscribeAndTranslate(audioBuffer, mime, ext, apiKey) {
   const buildForm = (translation = false) => {
     const blob = new Blob([audioBuffer], { type: mime });
@@ -893,13 +919,7 @@ async function callGroqTranscribeAndTranslate(audioBuffer, mime, ext, apiKey) {
     text: String(segment.text || '').trim(),
     words: [],
   }));
-  const rawWords = (transJson.words || [])
-    .map((word) => ({
-      text: String(word.word || word.text || '').trim(),
-      start: Number(word.start ?? 0),
-      end: Number(word.end ?? (word.start ?? 0) + 0.3),
-    }))
-    .filter((word) => word.text);
+  const rawWords = normalizeWordTimestamps(transJson);
 
   let englishText = originalText;
   let tlSegments = [];
@@ -998,11 +1018,7 @@ async function callWhisperTranscribeAndTranslate(audioBuffer, mime, ext, apiKey)
       text: String(s.text || '').trim(),
       words: [],
     }));
-    rawWords = (transJson.words || []).map((w) => ({
-      text: String(w.word || w.text || '').trim(),
-      start: Number(w.start ?? 0),
-      end: Number(w.end ?? (w.start ?? 0) + 0.3),
-    })).filter((w) => w.text);
+    rawWords = normalizeWordTimestamps(transJson);
   }
 
   let englishText = originalText;

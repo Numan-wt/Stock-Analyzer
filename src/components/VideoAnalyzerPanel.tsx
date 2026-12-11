@@ -565,7 +565,6 @@ const SyncedMediaTranscript: React.FC<SyncedMediaTranscriptProps> = ({
   useEffect(() => {
     if (mediaKind !== 'youtube' || !videoId) return;
     let cancelled = false;
-    let pollTimer: number | null = null;
 
     loadYouTubeIframeApi().then(() => {
       if (cancelled || !ytContainerRef.current || !window.YT?.Player) return;
@@ -590,18 +589,10 @@ const SyncedMediaTranscript: React.FC<SyncedMediaTranscriptProps> = ({
           },
         },
       });
-
-      pollTimer = window.setInterval(() => {
-        const t = ytPlayerRef.current?.getCurrentTime?.();
-        if (typeof t === 'number' && Number.isFinite(t)) {
-          setCurrentTime(t);
-        }
-      }, 160);
     });
 
     return () => {
       cancelled = true;
-      if (pollTimer !== null) window.clearInterval(pollTimer);
       try {
         ytPlayerRef.current?.destroy?.();
       } catch {
@@ -610,6 +601,27 @@ const SyncedMediaTranscript: React.FC<SyncedMediaTranscriptProps> = ({
       ytPlayerRef.current = null;
     };
   }, [mediaKind, videoId]);
+
+  useEffect(() => {
+    if (!isPlaying) return;
+    let frameId = 0;
+    const syncCurrentTime = () => {
+      let time: number | undefined;
+      if (mediaKind === 'youtube') {
+        time = ytPlayerRef.current?.getCurrentTime?.();
+      } else if (mediaKind === 'mp4') {
+        time = videoRef.current?.currentTime;
+      } else if (mediaKind === 'mp3') {
+        time = audioRef.current?.currentTime;
+      }
+
+      if (typeof time === 'number' && Number.isFinite(time)) setCurrentTime(time);
+      frameId = window.requestAnimationFrame(syncCurrentTime);
+    };
+
+    frameId = window.requestAnimationFrame(syncCurrentTime);
+    return () => window.cancelAnimationFrame(frameId);
+  }, [isPlaying, mediaKind, videoId, mediaUrl]);
 
   const seekToTime = (sec: number) => {
     const target = Math.max(0, sec);
@@ -720,12 +732,14 @@ const SyncedMediaTranscript: React.FC<SyncedMediaTranscriptProps> = ({
               ? `Click any ${hasWordTimings ? 'word or line' : 'line'} to seek`
               : 'Timestamped segments unavailable for this source'}
           </span>
-          {segments.some(
-            (segment) =>
-              segment.wordTimingsEstimated || segment.englishWordTimingsEstimated
-          ) && (
+          {segments.some((segment) => segment.wordTimingsEstimated) && (
             <span className="text-amber-700">
-              Word timing is estimated where exact timestamps are unavailable.
+              Original word timings are estimated because exact timestamps are unavailable.
+            </span>
+          )}
+          {segments.some((segment) => segment.englishWordTimingsEstimated) && (
+            <span className="text-amber-700">
+              Translated English word alignment is approximate.
             </span>
           )}
           <label className="inline-flex cursor-pointer items-center gap-1.5 font-medium text-slate-700">
