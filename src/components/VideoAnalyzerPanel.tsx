@@ -48,6 +48,35 @@ export interface TranscriptSegment {
   englishWordTimingsEstimated?: boolean;
 }
 
+type ActiveWordPosition = {
+  segmentIndex: number;
+  wordIndex: number;
+  start: number;
+};
+
+function findActiveWord(
+  segments: TranscriptSegment[],
+  currentTime: number,
+  field: 'words' | 'englishWords'
+): ActiveWordPosition | null {
+  let activeWord: ActiveWordPosition | null = null;
+
+  segments.forEach((segment, segmentIndex) => {
+    const words = segment[field] || [];
+    words.forEach((word, wordIndex) => {
+      if (
+        currentTime >= word.start &&
+        currentTime < word.end &&
+        (!activeWord || word.start >= activeWord.start)
+      ) {
+        activeWord = { segmentIndex, wordIndex, start: word.start };
+      }
+    });
+  });
+
+  return activeWord;
+}
+
 export interface AnalyzedVideoPayload {
   recommendation: AnalystRecommendation;
   stockSeries: StockSeries;
@@ -638,6 +667,15 @@ const SyncedMediaTranscript: React.FC<SyncedMediaTranscriptProps> = ({
     return currentTime > 0 ? idx : -1;
   }, [segments, currentTime]);
 
+  const activeOriginalWord = useMemo(
+    () => findActiveWord(segments, currentTime, 'words'),
+    [segments, currentTime]
+  );
+  const activeEnglishWord = useMemo(
+    () => findActiveWord(segments, currentTime, 'englishWords'),
+    [segments, currentTime]
+  );
+
   useEffect(() => {
     if (!autoScroll || activeSegIdx < 0) return;
     const scrollBox = (box: HTMLDivElement | null, el: HTMLDivElement | null | undefined) => {
@@ -781,7 +819,9 @@ const SyncedMediaTranscript: React.FC<SyncedMediaTranscriptProps> = ({
                     </button>
                     {words ? (
                       words.map((w, wIdx) => {
-                        const isActiveWord = currentTime >= w.start && currentTime < w.end;
+                        const isActiveWord =
+                          activeOriginalWord?.segmentIndex === idx &&
+                          activeOriginalWord.wordIndex === wIdx;
                         return (
                           <span
                             key={wIdx}
@@ -847,7 +887,9 @@ const SyncedMediaTranscript: React.FC<SyncedMediaTranscriptProps> = ({
                     </span>
                     {words ? (
                       words.map((w, wIdx) => {
-                        const isActiveWord = currentTime >= w.start && currentTime < w.end;
+                        const isActiveWord =
+                          activeEnglishWord?.segmentIndex === idx &&
+                          activeEnglishWord.wordIndex === wIdx;
                         return (
                           <span
                             key={wIdx}
